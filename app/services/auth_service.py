@@ -1,4 +1,4 @@
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import(
@@ -24,7 +24,7 @@ async def authenticate_user(
 
     result = await session.execute(
         select(User).where(
-            func.lower(User.email) == clean_email
+            User.email == clean_email
         )
     )
 
