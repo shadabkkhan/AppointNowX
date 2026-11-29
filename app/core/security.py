@@ -18,6 +18,10 @@ def hash_password(text_password: str) -> str:
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     encode_plaintext = plain_password.encode("utf-8")
+
+    if len(encode_plaintext) > 72:
+        return False
+
     encode_hashed_password = hashed_password.encode("utf-8")
 
     if len(encode_hashed_password) > 72:
