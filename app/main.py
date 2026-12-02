@@ -1,3 +1,4 @@
+from app.routers.organizations import router as organizations_router
 
 from app.core.config import settings
 from app.routers.auth import router as auth_router
@@ -39,5 +40,10 @@ async def health_check():
 
 app.include_router(
     auth_router,
+    prefix=settings.api_v1_prefix,
+)
+
+app.include_router(
+    organizations_router,
     prefix=settings.api_v1_prefix,
 )

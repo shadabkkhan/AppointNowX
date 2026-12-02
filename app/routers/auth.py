@@ -10,7 +10,7 @@ from app.core.exceptions import (
 )
 from app.db.session import get_db
 from app.schemas.registration import (
-    OrganizationRegistrationRequest,
+    OrganizationRegistrationReqst,
     RegistrationResponse,
 )
 from app.services.registration_service import register_organization
@@ -47,7 +47,7 @@ async def get_me(
     status_code=status.HTTP_201_CREATED,
 )
 async def register(
-    data: OrganizationRegistrationRequest,
+    data: OrganizationRegistrationReqst,
     session: AsyncSession = Depends(get_db),
 ) -> RegistrationResponse:
 

@@ -1,6 +1,7 @@
-
-import re
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from app.schemas.validators import (
+    normalize_phone,
+    validate_timezone,
+)
 
 from pydantic import (
     BaseModel,
@@ -15,7 +16,7 @@ from app.models.organization import OrganizationType
 from app.models.user import UserRole
 
 
-class OrganizationRegistrationRequest(BaseModel):
+class OrganizationRegistrationReqst(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         str_strip_whitespace=False,
@@ -39,12 +40,7 @@ class OrganizationRegistrationRequest(BaseModel):
     @field_validator("timezone")
     @classmethod
     def validate_timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError):
-            raise ValueError("Invalid timezone.") from None
-
-        return value
+        return validate_timezone(value)
 
     @field_validator("owner_email", mode="before")
     @classmethod
@@ -72,18 +68,7 @@ class OrganizationRegistrationRequest(BaseModel):
     @field_validator("owner_phone", mode="before")
     @classmethod
     def normalize_owner_phone(cls, value: object) -> object:
-        if value is None:
-            return None
-
-        if not isinstance(value, str):
-            return value
-
-        normalized = re.sub(r"[\s()\-]", "", value)
-
-        if not re.fullmatch(r"\+?[0-9]{7,15}", normalized):
-            raise ValueError("Invalid phone number.")
-
-        return normalized
+        return normalize_phone(value)
 
 
 class RegisteredOrganizationResponse(BaseModel):
