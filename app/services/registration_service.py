@@ -6,12 +6,12 @@ from app.core.exceptions import EmailAlreadyRegisteredError
 from app.core.security import hash_password
 from app.models.organization import Organization
 from app.models.user import User, UserRole
-from app.schemas.registration import OrganizationRegistrationRequest
+from app.schemas.registration import OrganizationRegistrationReqst
 
 
 async def register_organization(
     session: AsyncSession,
-    data: OrganizationRegistrationRequest,
+    data: OrganizationRegistrationReqst,
 ) -> tuple[Organization, User]:
     try:
         organization = Organization(

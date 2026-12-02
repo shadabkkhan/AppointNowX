@@ -6,7 +6,7 @@ from app.core.exceptions import EmailAlreadyRegisteredError
 from app.core.security import verify_password
 from app.models.organization import Organization
 from app.models.user import User, UserRole
-from app.schemas.registration import OrganizationRegistrationRequest
+from app.schemas.registration import OrganizationRegistrationReqst
 from app.services.registration_service import register_organization
 
 def valid_registration_data(**overrides):
@@ -21,7 +21,7 @@ def valid_registration_data(**overrides):
 
     data.update(overrides)
 
-    return OrganizationRegistrationRequest(**data)
+    return OrganizationRegistrationReqst(**data)
 
 
 async def test_register_organization_creates_organization_and_owner(db_session):
