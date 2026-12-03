@@ -18,3 +18,11 @@ class OrganizationNotFoundError(Exception):
 
 class PhoneNumberInUseError(Exception):
     """Raised when the organization phone no is already in use"""
+
+
+class DoctorNotFoundError(Exception):
+    """Raised when a doctor does not exist in the callers organization."""
+
+
+class DoctorAccessDeniedError(Exception):
+    """Raised when a doctor try to access another doctor profile."""

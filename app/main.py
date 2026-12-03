@@ -2,6 +2,7 @@ from app.routers.organizations import router as organizations_router
 
 from app.core.config import settings
 from app.routers.auth import router as auth_router
+from app.routers.doctors import router as doctors_router
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -45,5 +46,10 @@ app.include_router(
 
 app.include_router(
     organizations_router,
+    prefix=settings.api_v1_prefix,
+)
+
+app.include_router(
+    doctors_router,
     prefix=settings.api_v1_prefix,
 )
