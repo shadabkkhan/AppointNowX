@@ -9,8 +9,13 @@ from app.core.exceptions import (
 )
 from app.db.session import get_db
 from app.models.user import User, UserRole
-from app.schemas.doctors import DoctorCreateReqst, DoctorResponse
-from app.services.doctor_service import create_doctor, get_doctor
+from app.schemas.doctors import DoctorCreateReqst, DoctorResponse, DoctorUpdateReqst
+from app.services.doctor_service import (
+    create_doctor,
+    get_doctor,
+    set_doctor_active,
+    update_doctor,
+)
 
 
 router = APIRouter(
@@ -88,6 +93,89 @@ async def read_doctor_profile(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to access this doctor profile.",
+        ) from exc
+
+    return DoctorResponse.model_validate(doctor)
+
+
+@router.post(
+    "/{doctor_id}/deactivate",
+    response_model=DoctorResponse,
+)
+async def deactivate_doctor(
+    doctor_id: int,
+    current_user: User = Depends(
+        require_roles(UserRole.OWNER, UserRole.ADMIN)
+    ),
+    session: AsyncSession = Depends(get_db),
+) -> DoctorResponse:
+    try:
+        doctor = await set_doctor_active(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+            is_active=False,
+        )
+    except DoctorNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Doctor not found.",
+        ) from exc
+
+    return DoctorResponse.model_validate(doctor)
+
+
+@router.post(
+    "/{doctor_id}/reactivate",
+    response_model=DoctorResponse,
+)
+async def reactivate_doctor(
+    doctor_id: int,
+    current_user: User = Depends(
+        require_roles(UserRole.OWNER, UserRole.ADMIN)
+    ),
+    session: AsyncSession = Depends(get_db),
+) -> DoctorResponse:
+    try:
+        doctor = await set_doctor_active(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+            is_active=True,
+        )
+    except DoctorNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Doctor not found.",
+        ) from exc
+
+    return DoctorResponse.model_validate(doctor)
+
+
+@router.patch(
+        "/{doctor_id}",
+        response_model=DoctorResponse,
+)
+async def update_doctor_profile(
+        doctor_id: int,
+        data: DoctorUpdateReqst,
+        current_user: User = Depends(
+            require_roles(UserRole.OWNER, UserRole.ADMIN)
+        ),
+        session: AsyncSession = Depends(get_db),
+) -> DoctorResponse:
+    try:
+        doctor = await update_doctor(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+            data=data,
+        )
+
+    except DoctorNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Doctor not found",
         ) from exc
 
     return DoctorResponse.model_validate(doctor)

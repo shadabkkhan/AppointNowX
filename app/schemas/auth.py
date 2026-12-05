@@ -43,6 +43,36 @@ class LoginRequest(BaseModel):
         return value
 
 
+class ChangePasswordReqst(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr
+    new_password: SecretStr
+
+    @field_validator("current_password", "new_password")
+    @classmethod
+    def validate_non_empty_password(cls, value: SecretStr) -> SecretStr:
+        password = value.get_secret_value()
+
+        if not password.strip():
+            raise ValueError("Password cannot be empty or whitespace")
+
+        return value
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, value: SecretStr) -> SecretStr:
+        password = value.get_secret_value()
+
+        if len(password) < 8:
+            raise ValueError("Password must be atleast 8 characters")
+
+        if len(password.encode("utf-8")) > 72:
+            raise ValueError("Password cannot exceed 72 UTF 8 bytes")
+
+        return value
+
+
 class TokenResponse(BaseModel):
 
     access_token: str

@@ -6,6 +6,11 @@ from app.core.exceptions import(
     InvalidCredentialsError
 )
 
+from app.core.exceptions import (
+    InvalidCurrentPasswordError,
+    PasswordUnchangedError,
+)
+
 from app.core.security import hash_password, verify_password
 from app.models.user import User
 
@@ -47,3 +52,25 @@ async def authenticate_user(
         raise AccountDisabledError
 
     return user
+
+
+async def change_password(
+    session: AsyncSession,
+    user: User,
+    current_password: str,
+    new_password: str,
+) -> None:
+
+    if not verify_password(current_password, user.hash_password):
+        raise InvalidCurrentPasswordError
+
+    if current_password == new_password:
+        raise PasswordUnchangedError
+
+    try:
+        user.hash_password = hash_password(new_password)
+        await session.commit()
+
+    except Exception:
+        await session.rollback()
+        raise

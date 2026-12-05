@@ -26,3 +26,11 @@ class DoctorNotFoundError(Exception):
 
 class DoctorAccessDeniedError(Exception):
     """Raised when a doctor try to access another doctor profile."""
+
+
+class InvalidCurrentPasswordError(Exception):
+    pass
+
+
+class PasswordUnchangedError(Exception):
+    pass

@@ -51,6 +51,31 @@ class DoctorCreateReqst(BaseModel):
         return " ".join(value.split())
 
 
+class DoctorUpdateReqst(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(
+        default=None, min_length=2, max_length=150
+    )
+
+    speciality: str | None = Field(default=None, min_length=2, max_length=150)
+    qualifications: list[str] | None = None
+    years_of_experience: int | None = Field(default=None, ge=0)
+    bio: str | None = Field(default=None, max_length=1000)
+    languages: list[str] | None = None
+
+    @field_validator("name", "speciality", mode="before")
+    @classmethod
+    def validate_required_text(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("This field cannot be null")
+
+        if isinstance(value, str):
+            return " ".join(value.split())
+
+        return value
+
+
 class DoctorResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
