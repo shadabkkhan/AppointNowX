@@ -6,7 +6,7 @@ from app.core.exceptions import EmailAlreadyRegisteredError
 from app.core.security import hash_password
 from app.models.doctor import Doctor
 from app.models.user import User, UserRole
-from app.schemas.doctors import DoctorCreateReqst
+from app.schemas.doctors import DoctorCreateReqst, DoctorUpdateReqst
 
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -107,3 +107,64 @@ async def get_doctor(
         raise DoctorAccessDeniedError
 
     return doctor
+
+
+
+async def set_doctor_active(
+    session: AsyncSession,
+    current_user: User,
+    doctor_id: int,
+    is_active: bool,
+) -> Doctor:
+    doctor = await get_doctor(
+        session=session,
+        current_user=current_user,
+        doctor_id=doctor_id,
+    )
+
+    try:
+        doctor.users.is_active = is_active
+
+        await session.commit()
+
+        return await get_doctor(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+        )
+
+    except Exception:
+        await session.rollback()
+        raise
+
+
+async def update_doctor(
+        session: AsyncSession,
+        current_user: User,
+        doctor_id: int,
+        data: DoctorUpdateReqst,
+
+) -> Doctor:
+    doctor = await get_doctor(
+        session=session,
+        current_user=current_user,
+        doctor_id=doctor_id,
+    )
+
+    try:
+        update_data = data.model_dump(exclude_unset=True)
+
+        for field, value in update_data.items():
+            setattr(doctor, field, value)
+
+        await session.commit()
+
+        return await get_doctor(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+        )
+
+    except Exception:
+        await session.rollback()
+        raise

@@ -1,6 +1,6 @@
 from app.core.config import settings
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
@@ -21,10 +21,17 @@ from app.schemas.auth import (
     CurrentUserResponse,
     LoginRequest,
     TokenResponse,
+    ChangePasswordReqst
     )
 
-from app.services.auth_service import authenticate_user
+from app.services.auth_service import authenticate_user, change_password
 from app.core.tokens import create_access_token
+
+from app.core.exceptions import (
+    InvalidCurrentPasswordError,
+    PasswordUnchangedError,
+)
+
 
 router = APIRouter(
     prefix="/auth",
@@ -107,3 +114,36 @@ async def login(
         token_type="bearer",
         expires_in=settings.access_token_expire_minutes * 60,
     )
+
+
+@router.post(
+    "/change-password",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def change_user_password(
+    data: ChangePasswordReqst,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> Response:
+
+    try:
+        await change_password(
+            session=session,
+            user=current_user,
+            current_password=data.current_password.get_secret_value(),
+            new_password=data.new_password.get_secret_value(),
+        )
+
+    except InvalidCurrentPasswordError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect",
+        ) from exc
+
+    except PasswordUnchangedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password must be different from current password",
+        ) from exc
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
