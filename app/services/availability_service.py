@@ -10,6 +10,8 @@ from app.schemas.availability import (
     AvailabilitySettingsUpdateReqst,
     WEEKDAYS,
     WeeklyScheduleReqst,
+    BreakTimesUpdateReqst,
+    LeavesUpdateReqst,
 )
 from app.services.doctor_service import get_doctor
 
@@ -98,6 +100,68 @@ async def update_availability_settings(
 
     try:
         await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+
+    return await get_doctor_availability(
+        session=session,
+        current_user=current_user,
+        doctor_id=doctor_id,
+    )
+
+
+async def set_break_times(
+    session: AsyncSession,
+    current_user: User,
+    doctor_id: int,
+    payload: BreakTimesUpdateReqst,
+) -> Doctor:
+    doctor = await get_doctor(
+        session=session,
+        current_user=current_user,
+        doctor_id=doctor_id,
+    )
+
+    doctor.break_times = [
+        item.model_dump(mode="json")
+        for item in payload.break_times
+    ]
+
+    try:
+        await session.commit()
+        await session.refresh(doctor)
+    except Exception:
+        await session.rollback()
+        raise
+
+    return await get_doctor_availability(
+        session=session,
+        current_user=current_user,
+        doctor_id=doctor_id,
+    )
+
+
+async def set_leaves(
+    session: AsyncSession,
+    current_user: User,
+    doctor_id: int,
+    payload: LeavesUpdateReqst,
+) -> Doctor:
+    doctor = await get_doctor(
+        session=session,
+        current_user=current_user,
+        doctor_id=doctor_id,
+    )
+
+    doctor.leaves = [
+        item.model_dump(mode="json")
+        for item in payload.leaves
+    ]
+
+    try:
+        await session.commit()
+        await session.refresh(doctor)
     except Exception:
         await session.rollback()
         raise

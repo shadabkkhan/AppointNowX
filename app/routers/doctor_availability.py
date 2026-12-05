@@ -13,11 +13,15 @@ from app.schemas.availability import (
     AvailabilityResponse,
     AvailabilitySettingsUpdateReqst,
     WeeklyScheduleReqst,
+    BreakTimesUpdateReqst,
+    LeavesUpdateReqst,
 )
 from app.services.availability_service import (
     get_doctor_availability,
     set_working_schedule,
     update_availability_settings,
+    set_break_times,
+    set_leaves,
 )
 
 
@@ -108,4 +112,51 @@ async def update_doctor_availability_settings(
             data=data,
         )
     except DoctorNotFoundError as exc:
+        raise handle_doctor_access_error(exc) from exc
+
+
+
+@router.put(
+    "/{doctor_id}/break-times",
+    response_model=AvailabilityResponse,
+)
+async def update_doctor_break_times(
+    doctor_id: int,
+    data: BreakTimesUpdateReqst,
+    current_user: User = Depends(
+        require_roles(UserRole.OWNER, UserRole.ADMIN)
+    ),
+    session: AsyncSession = Depends(get_db),
+) -> AvailabilityResponse:
+    try:
+        return await set_break_times(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+            payload=data,
+        )
+    except (DoctorNotFoundError, DoctorAccessDeniedError) as exc:
+        raise handle_doctor_access_error(exc) from exc
+
+
+@router.put(
+    "/{doctor_id}/leaves",
+    response_model=AvailabilityResponse,
+)
+async def update_doctor_leaves(
+    doctor_id: int,
+    data: LeavesUpdateReqst,
+    current_user: User = Depends(
+        require_roles(UserRole.OWNER, UserRole.ADMIN)
+    ),
+    session: AsyncSession = Depends(get_db),
+) -> AvailabilityResponse:
+    try:
+        return await set_leaves(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+            payload=data,
+        )
+    except (DoctorNotFoundError, DoctorAccessDeniedError) as exc:
         raise handle_doctor_access_error(exc) from exc
