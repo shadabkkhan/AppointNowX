@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import require_roles
@@ -9,12 +9,20 @@ from app.core.exceptions import (
 )
 from app.db.session import get_db
 from app.models.user import User, UserRole
-from app.schemas.doctors import DoctorCreateReqst, DoctorResponse, DoctorUpdateReqst
+from app.schemas.doctors import (
+    DoctorCreateReqst,
+    DoctorResponse,
+    DoctorUpdateReqst,
+    DoctorListFilters,
+    DoctorListItem,
+    DoctorListResponse,
+)
 from app.services.doctor_service import (
     create_doctor,
     get_doctor,
     set_doctor_active,
     update_doctor,
+    list_doctors as list_doctors_service,
 )
 
 
@@ -58,6 +66,59 @@ async def create_doctor_profile(
     )
 
     return DoctorResponse.model_validate(doctor)
+
+
+@router.get("", response_model=DoctorListResponse)
+async def get_doctors(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    name: str | None = Query(default=None, max_length=100),
+    speciality: str | None = Query(default=None, max_length=100),
+    is_active: bool | None = Query(default=None),
+    walk_in: bool | None = Query(default=None),
+    on_leave: bool | None = Query(default=None),
+    session: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(UserRole.OWNER, UserRole.ADMIN)
+    ),
+) -> DoctorListResponse:
+
+    filters = DoctorListFilters(
+        name=name,
+        speciality=speciality,
+        is_active=is_active,
+        walk_in=walk_in,
+        on_leave=on_leave,
+    )
+
+    rows, total = await list_doctors_service(
+        session=session,
+        current_user=current_user,
+        filters=filters,
+        limit=limit,
+        offset=offset,
+    )
+
+    items = [
+        DoctorListItem(
+            id=doctor.id,
+            name=doctor.name,
+            speciality=doctor.speciality,
+            email=user.email,
+            is_active=user.is_active,
+            on_leave=doctor.on_leave,
+            walk_in=doctor.walk_in,
+            years_of_experience=doctor.years_of_experience,
+        )
+        for doctor, user in rows
+    ]
+
+    return DoctorListResponse(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get(

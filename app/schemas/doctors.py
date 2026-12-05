@@ -90,3 +90,40 @@ class DoctorResponse(BaseModel):
     years_of_experience: int | None
     bio: str | None
     languages: list[str] | None
+
+
+class DoctorListFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=100)
+    speciality: str | None = Field(default=None, max_length=100)
+    is_active: bool | None = None
+    walk_in: bool | None = None
+    on_leave: bool | None = None
+
+    @field_validator("name", "speciality", mode="before")
+    @classmethod
+    def normalize_filter_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned_value = value.strip()
+            return cleaned_value or None
+
+        return value
+
+
+class DoctorListItem(BaseModel):
+    id: int
+    name: str
+    speciality: str
+    email: EmailStr
+    is_active: bool
+    on_leave: bool
+    walk_in: bool
+    years_of_experience: int | None
+
+
+class DoctorListResponse(BaseModel):
+    items: list[DoctorListItem]
+    total: int
+    limit: int
+    offset: int

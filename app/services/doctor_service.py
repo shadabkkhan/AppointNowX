@@ -6,10 +6,11 @@ from app.core.exceptions import EmailAlreadyRegisteredError
 from app.core.security import hash_password
 from app.models.doctor import Doctor
 from app.models.user import User, UserRole
-from app.schemas.doctors import DoctorCreateReqst, DoctorUpdateReqst
+from app.schemas.doctors import DoctorCreateReqst, DoctorUpdateReqst, DoctorListFilters
 
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.orm import selectinload
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import (
     DoctorAccessDeniedError,
@@ -168,3 +169,77 @@ async def update_doctor(
     except Exception:
         await session.rollback()
         raise
+
+
+def _build_doctor_list_conditions(
+    organization_id: int,
+    filters: DoctorListFilters,
+) -> list[ColumnElement[bool]]:
+    conditions: list[ColumnElement[bool]] = [
+        Doctor.organization_id == organization_id,
+    ]
+
+    if filters.name is not None:
+        conditions.append(
+            Doctor.name.contains(filters.name, autoescape=True)
+        )
+
+    if filters.speciality is not None:
+        conditions.append(
+            Doctor.speciality.contains(
+                filters.speciality,
+                autoescape=True,
+            )
+        )
+
+    if filters.is_active is not None:
+        conditions.append(User.is_active == filters.is_active)
+
+    if filters.walk_in is not None:
+        conditions.append(Doctor.walk_in == filters.walk_in)
+
+    if filters.on_leave is not None:
+        conditions.append(Doctor.on_leave == filters.on_leave)
+
+    return conditions
+
+
+async def list_doctors(
+    session: AsyncSession,
+    current_user: User,
+    filters: DoctorListFilters,
+    limit: int,
+    offset: int,
+) -> tuple[list[tuple[Doctor, User]], int]:
+
+    conditions = _build_doctor_list_conditions(
+        organization_id=current_user.organization_id,
+        filters=filters,
+    )
+
+    rows_statement = (
+        select(Doctor, User)
+        .join(User, Doctor.user_id == User.id)
+        .where(*conditions)
+        .order_by(Doctor.name, Doctor.id)
+        .limit(limit)
+        .offset(offset)
+    )
+
+    count_statement = (
+        select(func.count(Doctor.id))
+        .join(User, Doctor.user_id == User.id)
+        .where(*conditions)
+    )
+
+    rows_result = await session.execute(rows_statement)
+    count_result = await session.execute(count_statement)
+
+    rows = [
+        (doctor, user)
+        for doctor, user in rows_result.all()
+    ]
+
+    total = count_result.scalar_one()
+
+    return rows, total
