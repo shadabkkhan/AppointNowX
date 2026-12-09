@@ -34,3 +34,11 @@ class InvalidCurrentPasswordError(Exception):
 
 class PasswordUnchangedError(Exception):
     pass
+
+
+class AdminNotFoundError(Exception):
+    pass
+
+
+class AdminSelfModificationError(Exception):
+    pass
