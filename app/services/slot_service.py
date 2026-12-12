@@ -25,8 +25,6 @@ from app.services.slot_calculator import (
 )
 
 
-
-
 WEEKDAYS = (
     "monday",
     "tuesday",
@@ -52,6 +50,7 @@ async def get_free_slots(
     target_date: date,
     appointment_type: str,
     now: datetime,
+    lock_bookings: bool = False,
 ) -> dict:
     result = await session.execute(
         select(
@@ -123,18 +122,21 @@ async def get_free_slots(
     day_start_utc = local_day_start.astimezone(timezone.utc)
     day_end_utc = local_day_end.astimezone(timezone.utc)
 
-    booking_result = await session.execute(
-        select(
-            Appointment.scheduled_start,
-            Appointment.scheduled_end,
-        ).where(
-            Appointment.doctor_id == doctor_id,
-            Appointment.organization_id == organization_id,
-            Appointment.status != AppointmentStatus.CANCELLED,
-            Appointment.scheduled_start < day_end_utc,
-            Appointment.scheduled_end > day_start_utc,
-        )
+    booking_query = select(
+        Appointment.scheduled_start,
+        Appointment.scheduled_end,
+    ).where(
+        Appointment.doctor_id == doctor_id,
+        Appointment.organization_id == organization_id,
+        Appointment.status != AppointmentStatus.CANCELLED,
+        Appointment.scheduled_start < day_end_utc,
+        Appointment.scheduled_end > day_start_utc,
     )
+
+    if lock_bookings:
+        booking_query = booking_query.with_for_update()
+
+    booking_result = await session.execute(booking_query)
 
     bookings = [
         TimeWindow(
@@ -156,14 +158,14 @@ async def get_free_slots(
     leaves = doctor.leaves or []
 
     blocked_reason = day_block_reason(
-    target_date=target_date,
-    is_active=is_active,
-    on_leave=doctor.on_leave,
-    leaves=leaves,
-    working_ranges=working_ranges,
-    bookings_count=len(bookings),
-    max_patient_per_day=doctor.max_patient_per_day,
-)
+        target_date=target_date,
+        is_active=is_active,
+        on_leave=doctor.on_leave,
+        leaves=leaves,
+        working_ranges=working_ranges,
+        bookings_count=len(bookings),
+        max_patient_per_day=doctor.max_patient_per_day,
+    )
 
     slots = calculate_free_slots(
         target_date=target_date,

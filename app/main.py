@@ -9,6 +9,7 @@ from app.routers.admins import router as admins_router
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from app.routers.appointments import router as appointments_router
 
 app = FastAPI(
     title="AppointNowX",
@@ -18,7 +19,7 @@ app = FastAPI(
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
-    request: Request,
+    _request: Request,
     exc: RequestValidationError,
 ) -> JSONResponse:
     sanitized_errors = [
@@ -63,5 +64,10 @@ app.include_router(
 
 app.include_router(
     admins_router,
+    prefix=settings.api_v1_prefix,
+)
+
+app.include_router(
+    appointments_router,
     prefix=settings.api_v1_prefix,
 )
