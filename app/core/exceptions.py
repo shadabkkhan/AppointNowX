@@ -42,3 +42,15 @@ class AdminNotFoundError(Exception):
 
 class AdminSelfModificationError(Exception):
     pass
+
+
+class NoAppointmentTypesConfiguredError(Exception):
+    """Raised when no appointment durations are configured."""
+
+
+class UnknownAppointmentTypeError(Exception):
+    """Raised when an appointment type is not configured."""
+
+
+class InvalidSlotDateError(Exception):
+    """Raised when the requested slot date is outside the allowed range."""

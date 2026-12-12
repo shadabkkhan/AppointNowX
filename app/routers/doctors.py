@@ -29,6 +29,17 @@ from app.schemas.appointment_durations import (
     DoctorAppointmentDurationsReqst,
 )
 
+from datetime import date, datetime
+
+from app.core.time import get_now
+from app.core.exceptions import (
+    InvalidSlotDateError,
+    NoAppointmentTypesConfiguredError,
+    UnknownAppointmentTypeError,
+)
+from app.schemas.slots import DoctorSlotsResponse
+from app.services.slot_service import get_free_slots
+
 
 router = APIRouter(
     prefix="/doctors",
@@ -272,3 +283,68 @@ async def update_doctor_durations(
         ) from exc
 
     return DoctorResponse.model_validate(doctor)
+
+
+
+@router.get(
+    "/{doctor_id}/slots",
+    response_model=DoctorSlotsResponse,
+)
+async def read_doctor_slots(
+    doctor_id: int,
+    target_date: date = Query(alias="date"),
+    appointment_type: str = Query(min_length=2, max_length=30),
+    now: datetime = Depends(get_now),
+    current_user: User = Depends(
+        require_roles(
+            UserRole.OWNER,
+            UserRole.ADMIN,
+            UserRole.DOCTOR,
+        )
+    ),
+    session: AsyncSession = Depends(get_db),
+) -> DoctorSlotsResponse:
+    try:
+        await get_doctor(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+        )
+
+        result = await get_free_slots(
+            session=session,
+            organization_id=current_user.organization_id,
+            doctor_id=doctor_id,
+            target_date=target_date,
+            appointment_type=appointment_type,
+            now=now,
+        )
+
+    except DoctorNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Doctor not found.",
+        ) from exc
+
+    except DoctorAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this doctor.",
+        ) from exc
+
+    except (
+        InvalidSlotDateError,
+        UnknownAppointmentTypeError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid date or appointment type.",
+        ) from exc
+
+    except NoAppointmentTypesConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No appointment types are configured.",
+        ) from exc
+
+    return DoctorSlotsResponse(**result)
