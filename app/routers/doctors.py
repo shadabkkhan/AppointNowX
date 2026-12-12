@@ -23,6 +23,10 @@ from app.services.doctor_service import (
     set_doctor_active,
     update_doctor,
     list_doctors as list_doctors_service,
+    update_doctor_appointment_durations,
+)
+from app.schemas.appointment_durations import (
+    DoctorAppointmentDurationsReqst,
 )
 
 
@@ -237,6 +241,34 @@ async def update_doctor_profile(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Doctor not found",
+        ) from exc
+
+    return DoctorResponse.model_validate(doctor)
+
+
+@router.put(
+    "/{doctor_id}/appointment-durations",
+    response_model=DoctorResponse,
+)
+async def update_doctor_durations(
+    doctor_id: int,
+    data: DoctorAppointmentDurationsReqst,
+    current_user: User = Depends(
+        require_roles(UserRole.OWNER, UserRole.ADMIN)
+    ),
+    session: AsyncSession = Depends(get_db),
+) -> DoctorResponse:
+    try:
+        doctor = await update_doctor_appointment_durations(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+            appointment_duration=data.appointment_duration,
+        )
+    except DoctorNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Doctor not found.",
         ) from exc
 
     return DoctorResponse.model_validate(doctor)

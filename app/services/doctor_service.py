@@ -171,6 +171,38 @@ async def update_doctor(
         raise
 
 
+async def update_doctor_appointment_durations(
+    session: AsyncSession,
+    current_user: User,
+    doctor_id: int,
+    appointment_duration: dict[str, int],
+) -> Doctor:
+    doctor = await get_doctor(
+        session=session,
+        current_user=current_user,
+        doctor_id=doctor_id,
+    )
+
+    try:
+        doctor.appointment_duration = (
+            dict(appointment_duration)
+            if appointment_duration
+            else None
+        )
+
+        await session.commit()
+
+        return await get_doctor(
+            session=session,
+            current_user=current_user,
+            doctor_id=doctor_id,
+        )
+
+    except Exception:
+        await session.rollback()
+        raise
+
+
 def _build_doctor_list_conditions(
     organization_id: int,
     filters: DoctorListFilters,

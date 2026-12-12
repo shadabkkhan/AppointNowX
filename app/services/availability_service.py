@@ -16,6 +16,19 @@ from app.schemas.availability import (
 from app.services.doctor_service import get_doctor
 
 
+def get_effective_appointment_durations(
+    doctor: Doctor,
+    organization_durations: dict[str, int] | None,
+) -> dict[str, int]:
+    if doctor.appointment_duration:
+        return dict(doctor.appointment_duration)
+
+    if organization_durations:
+        return dict(organization_durations)
+
+    return {}
+
+
 async def get_doctor_availability(
     session: AsyncSession,
     current_user: User,
@@ -27,10 +40,17 @@ async def get_doctor_availability(
         doctor_id=doctor_id,
     )
 
-    organization_timezone = await session.scalar(
-        select(Organization.timezone).where(
+    organization_result = await session.execute(
+        select(
+            Organization.timezone,
+            Organization.appointment_duration,
+        ).where(
             Organization.id == doctor.organization_id
         )
+    )
+
+    organization_timezone, organization_appointment_duration = (
+        organization_result.one()
     )
 
     effective_timezone = doctor.timezone or organization_timezone
@@ -43,6 +63,10 @@ async def get_doctor_availability(
     return AvailabilityResponse(
         doctor_id=doctor.id,
         effective_timezone=effective_timezone,
+        appointment_duration=get_effective_appointment_durations(
+            doctor,
+            organization_appointment_duration,
+        ),
         working_schedule=WeeklyScheduleReqst.model_validate(
             working_schedule
         ),

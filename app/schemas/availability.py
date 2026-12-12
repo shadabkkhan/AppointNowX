@@ -125,6 +125,7 @@ class AvailabilityResponse(BaseModel):
 
     doctor_id: int
     effective_timezone: str
+    appointment_duration: dict[str, int]
     working_schedule: WeeklyScheduleReqst
     break_times: list[dict[str, Any]]
     leaves: list[dict[str, Any]]
