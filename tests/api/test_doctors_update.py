@@ -5,6 +5,7 @@ from sqlalchemy import select
 from app.core.tokens import create_access_token
 from app.models.user import User, UserRole
 from tests.factories import TEST_PASSWORD, make_organization, make_user
+from app.models.doctor import Doctor
 
 
 pytestmark = pytest.mark.anyio
@@ -211,3 +212,106 @@ async def test_doctor_cannot_deactivate_doctor(client, db_session):
     )
 
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize("role", [UserRole.OWNER, UserRole.ADMIN])
+async def test_owner_and_admin_can_update_doctor_appointment_durations(
+    client,
+    db_session,
+    role: UserRole,
+) -> None:
+    organization = await make_organization(db_session)
+
+    owner = await make_user(
+        db_session,
+        organization=organization,
+        role=UserRole.OWNER,
+    )
+
+    actor = (
+        owner
+        if role == UserRole.OWNER
+        else await make_user(
+            db_session,
+            organization=organization,
+            role=UserRole.ADMIN,
+        )
+    )
+
+    doctor_id, _ = await create_doctor(client, db_session, owner)
+    durations = {"consultation": 30, "cleaning": 45}
+
+    response = await client.put(
+        f"/api/v1/doctors/{doctor_id}/appointment-durations",
+        headers=auth_headers(actor),
+        json={"appointment_duration": durations},
+    )
+
+    assert response.status_code == 200
+
+    doctor = await db_session.scalar(
+        select(Doctor).where(Doctor.id == doctor_id)
+    )
+    assert doctor is not None
+    assert doctor.appointment_duration == durations
+
+
+async def test_empty_doctor_appointment_durations_clear_override(
+    client,
+    db_session,
+) -> None:
+    owner = await make_user(db_session, role=UserRole.OWNER)
+    doctor_id, _ = await create_doctor(client, db_session, owner)
+
+    set_response = await client.put(
+        f"/api/v1/doctors/{doctor_id}/appointment-durations",
+        headers=auth_headers(owner),
+        json={
+            "appointment_duration": {
+                "consultation": 30,
+            }
+        },
+    )
+    assert set_response.status_code == 200
+
+    clear_response = await client.put(
+        f"/api/v1/doctors/{doctor_id}/appointment-durations",
+        headers=auth_headers(owner),
+        json={"appointment_duration": {}},
+    )
+    assert clear_response.status_code == 200
+
+    doctor = await db_session.scalar(
+        select(Doctor).where(Doctor.id == doctor_id)
+    )
+    assert doctor is not None
+    assert doctor.appointment_duration is None
+
+
+async def test_cross_organization_admin_cannot_update_doctor_durations(
+    client,
+    db_session,
+) -> None:
+    organization_a = await make_organization(db_session)
+    organization_b = await make_organization(db_session)
+
+    owner_a = await make_user(
+        db_session,
+        organization=organization_a,
+        role=UserRole.OWNER,
+    )
+    admin_b = await make_user(
+        db_session,
+        organization=organization_b,
+        role=UserRole.ADMIN,
+    )
+
+    doctor_id, _ = await create_doctor(client, db_session, owner_a)
+
+    response = await client.put(
+        f"/api/v1/doctors/{doctor_id}/appointment-durations",
+        headers=auth_headers(admin_b),
+        json={"appointment_duration": {"consultation": 30}},
+    )
+
+    assert response.status_code == 404

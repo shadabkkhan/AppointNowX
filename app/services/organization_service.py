@@ -65,3 +65,22 @@ async def update_organization(
     except Exception:
         await session.rollback()
         raise
+
+
+async def update_organization_appointment_durations(
+    session: AsyncSession,
+    current_user: User,
+    appointment_duration: dict[str, int],
+) -> Organization:
+    organization = await get_organization(session, current_user)
+
+    organization.appointment_duration = dict(appointment_duration)
+
+    try:
+        await session.commit()
+        await session.refresh(organization)
+        return organization
+
+    except Exception:
+        await session.rollback()
+        raise

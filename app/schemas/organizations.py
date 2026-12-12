@@ -27,6 +27,7 @@ class OrganizationResponse(BaseModel):
     whatsapp_enabled: bool
     chat_enabled: bool
     call_enabled: bool
+    appointment_duration: dict[str, int] | None
     created_at: datetime
     updated_at: datetime
 
