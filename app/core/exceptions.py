@@ -54,3 +54,7 @@ class UnknownAppointmentTypeError(Exception):
 
 class InvalidSlotDateError(Exception):
     """Raised when the requested slot date is outside the allowed range."""
+
+
+class SlotNotAvailableError(Exception):
+    """Raised when the requested appointment slot is unavailable."""
