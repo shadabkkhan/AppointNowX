@@ -7,14 +7,202 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
+    AppointmentNotFoundError,
+    DoctorAccessDeniedError,
     DoctorNotFoundError,
+    InvalidStatusTransitionError,
     SlotNotAvailableError,
 )
 from app.models.appointment import Appointment, AppointmentStatus
 from app.models.doctor import Doctor
+from app.models.organization import Organization
+from app.models.user import User, UserRole
 from app.schemas.appointments import AppointmentCreateReqst
 from app.services.slot_service import get_free_slots
-from app.models.organization import Organization
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    """Treat naive MySQL datetimes as UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(timezone.utc)
+
+
+def assert_transition_allowed(
+    current_status: AppointmentStatus,
+    target_status: AppointmentStatus,
+    scheduled_start: datetime,
+    now: datetime,
+) -> None:
+    """Validate an appointment status transition without database access."""
+
+    allowed_targets = {
+        AppointmentStatus.PENDING: {
+            AppointmentStatus.CONFIRMED,
+            AppointmentStatus.CANCELLED,
+        },
+        AppointmentStatus.CONFIRMED: {
+            AppointmentStatus.COMPLETED,
+            AppointmentStatus.NO_SHOW,
+            AppointmentStatus.CANCELLED,
+        },
+    }
+
+    if target_status not in allowed_targets.get(current_status, set()):
+        raise InvalidStatusTransitionError(
+            f"Transition from '{current_status.value}' "
+            f"to '{target_status.value}' is not allowed."
+        )
+
+    start_utc = _ensure_utc(scheduled_start)
+    now_utc = _ensure_utc(now)
+
+    if (
+        target_status == AppointmentStatus.CANCELLED
+        and now_utc >= start_utc
+    ):
+        raise InvalidStatusTransitionError(
+            "Cannot cancel an appointment after its scheduled start time."
+        )
+
+    if (
+        target_status in {
+            AppointmentStatus.COMPLETED,
+            AppointmentStatus.NO_SHOW,
+        }
+        and now_utc < start_utc
+    ):
+        raise InvalidStatusTransitionError(
+            f"Cannot mark appointment as '{target_status.value}' "
+            "before its scheduled start time."
+        )
+
+
+async def get_appointment(
+    session: AsyncSession,
+    organization_id: int,
+    appointment_id: int,
+    viewer: User,
+) -> Appointment:
+    """Get an appointment with organization and doctor ownership checks."""
+
+    result = await session.execute(
+        select(Appointment).where(
+            Appointment.id == appointment_id,
+            Appointment.organization_id == organization_id,
+        )
+    )
+
+    appointment = result.scalar_one_or_none()
+
+    if appointment is None:
+        raise AppointmentNotFoundError
+
+    if viewer.role == UserRole.DOCTOR:
+        doctor_id = await session.scalar(
+            select(Doctor.id).where(
+                Doctor.user_id == viewer.id,
+                Doctor.organization_id == organization_id,
+            )
+        )
+
+        if doctor_id is None or appointment.doctor_id != doctor_id:
+            raise DoctorAccessDeniedError
+
+    return appointment
+
+
+async def cancel_appointment(
+    session: AsyncSession,
+    organization_id: int,
+    appointment_id: int,
+    reason: str | None,
+    now: datetime,
+) -> Appointment:
+    """Cancel an appointment and save its cancellation reason."""
+
+    try:
+        result = await session.execute(
+            select(Appointment)
+            .where(
+                Appointment.id == appointment_id,
+                Appointment.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+
+        appointment = result.scalar_one_or_none()
+
+        if appointment is None:
+            raise AppointmentNotFoundError
+
+        assert_transition_allowed(
+            current_status=appointment.status,
+            target_status=AppointmentStatus.CANCELLED,
+            scheduled_start=appointment.scheduled_start,
+            now=now,
+        )
+
+        appointment.status = AppointmentStatus.CANCELLED
+        appointment.cancellation_reason = reason
+
+        await session.commit()
+        await session.refresh(appointment)
+
+        return appointment
+
+    except Exception:
+        await session.rollback()
+        raise
+
+
+async def change_status(
+    session: AsyncSession,
+    organization_id: int,
+    appointment_id: int,
+    target_status: AppointmentStatus,
+    now: datetime,
+) -> Appointment:
+    """Change an appointment status without allowing cancellation here."""
+
+    try:
+        if target_status == AppointmentStatus.CANCELLED:
+            raise InvalidStatusTransitionError(
+                "Cancellation must be performed through the cancellation endpoint."
+            )
+
+        result = await session.execute(
+            select(Appointment)
+            .where(
+                Appointment.id == appointment_id,
+                Appointment.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+
+        appointment = result.scalar_one_or_none()
+
+        if appointment is None:
+            raise AppointmentNotFoundError
+
+        assert_transition_allowed(
+            current_status=appointment.status,
+            target_status=target_status,
+            scheduled_start=appointment.scheduled_start,
+            now=now,
+        )
+
+        appointment.status = target_status
+
+        await session.commit()
+        await session.refresh(appointment)
+
+        return appointment
+
+    except Exception:
+        await session.rollback()
+        raise
 
 
 async def create_appointment(
@@ -39,8 +227,7 @@ async def create_appointment(
         if doctor is None:
             raise DoctorNotFoundError
 
-        # 2. Convert the requested instant to the doctor's timezone.
-        # The organization's timezone is used when the doctor has no override.
+        # 2. Resolve the effective timezone.
         organization_timezone = await session.scalar(
             select(Organization.timezone).where(
                 Organization.id == organization_id
@@ -65,18 +252,17 @@ async def create_appointment(
             lock_bookings=True,
         )
 
-        # Use the effective timezone returned by the availability service.
         if availability["timezone"] != effective_timezone:
             raise ValueError("Doctor timezone changed during booking.")
 
-        # 4. Verify that the requested instant is still available.
+        # 4. Verify the requested instant is still available.
         if not any(
             requested_start == available_slot
             for available_slot in availability["slots"]
         ):
             raise SlotNotAvailableError
 
-        # 5. Calculate the appointment end and convert both boundaries to UTC.
+        # 5. Calculate the appointment end and convert to UTC.
         start_utc = requested_start.astimezone(timezone.utc)
 
         end_utc = start_utc + timedelta(
