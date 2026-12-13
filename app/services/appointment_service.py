@@ -17,7 +17,10 @@ from app.models.appointment import Appointment, AppointmentStatus
 from app.models.doctor import Doctor
 from app.models.organization import Organization
 from app.models.user import User, UserRole
-from app.schemas.appointments import AppointmentCreateReqst
+from app.schemas.appointments import (
+    AppointmentCreateReqst,
+    AppointmentRescheduleReqst
+)
 from app.services.slot_service import get_free_slots
 
 
@@ -212,7 +215,6 @@ async def create_appointment(
     now: datetime,
 ) -> Appointment:
     try:
-        # 1. Lock the doctor row within the current organization.
         doctor_result = await session.execute(
             select(Doctor)
             .where(
@@ -297,7 +299,138 @@ async def create_appointment(
 
         session.add(appointment)
 
-        # 7. Commit once after successful validation and insertion.
+        await session.commit()
+        await session.refresh(appointment)
+
+        return appointment
+
+    except Exception:
+        await session.rollback()
+        raise
+
+async def reschedule_appointment(
+        session: AsyncSession,
+        organization_id: int,
+        appointment_id: int,
+        new_start: datetime,
+        now: datetime,
+) -> Appointment:
+    """Reschedule the appointment while preserving its duration and status.
+
+    Always lock dr first and then appointment second
+    """
+
+    try:
+        doctor_id = await session.scalar(
+            select(Appointment.doctor_id).where(
+                Appointment.id == appointment_id,
+                Appointment.organization_id == organization_id,
+            )
+        )
+
+        if doctor_id is None:
+            raise AppointmentNotFoundError
+
+        doctor = await session.scalar(
+            select(Doctor)
+            .where(
+                Doctor.id == doctor_id,
+                Doctor.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+
+        if doctor is None:
+            raise AppointmentNotFoundError
+
+        appointment = await session.scalar(
+            select(Appointment)
+            .where(
+                Appointment.id == appointment_id,
+                Appointment.organization_id == organization_id,
+                Appointment.doctor_id == doctor_id,
+            )
+            .with_for_update()
+        )
+
+        if appointment is None:
+            raise AppointmentNotFoundError
+
+
+        current_start = _ensure_utc(appointment.scheduled_start)
+        current_end = _ensure_utc(appointment.scheduled_end)
+        now_utc = _ensure_utc(now)
+
+        if appointment.status not in{
+            AppointmentStatus.PENDING,
+            AppointmentStatus.CONFIRMED,
+        }:
+            raise InvalidStatusTransitionError(
+                "Only pending or confirmed appointments can be reschedule"
+            )
+
+        if now_utc >= current_start:
+            raise InvalidStatusTransitionError(
+                "Astartes appointment cnnot be rescheduled"
+            )
+
+        if new_start.tzinfo is None or new_start.utcoffset() is None:
+            raise ValueError("New start time must be timezone aware")
+
+        new_start_utc = new_start.astimezone(timezone.utc)
+
+        if new_start == current_start:
+            raise InvalidStatusTransitionError(
+                "The new time is the same as the ucurrent appointment time"
+            )
+
+        organization_timezone = await session.scalar(
+            select(Organization.timezone).where(
+                Organization.id == organization_id
+            )
+        )
+
+        if organization_timezone is None:
+            raise ValueError("Organization timezone is not configured")
+
+        effective_timezone = doctor.timezone or organization_timezone
+        doctor_timezone = ZoneInfo(effective_timezone)
+        local_new_starrt = new_start.astimezone(doctor_timezone)
+
+        original_duration = current_end - current_start
+
+        if original_duration <= timedelta(0):
+            raise ValueError('Stored appointment duration is invalid')
+
+
+        availability = await get_free_slots(
+            session=session,
+            organization_id=organization_id,
+            doctor_id=doctor.id,
+            target_date=local_new_starrt.date(),
+            appointment_type=appointment.appointment_type,
+            now=now,
+            lock_bookings=True,
+            exclude_appointment_id=appointment.id,
+            duration_minutes_override=int(
+                original_duration.total_seconds() // 60
+            ),
+        )
+
+        if availability["timezone"] != effective_timezone:
+            raise ValueError("Doctor timezone changed during rescheduling")
+
+        if not any(
+            local_new_starrt == slot
+            for slot in availability["slots"]
+        ):
+            raise SlotNotAvailableError
+
+
+        appointment.scheduled_start = new_start_utc
+        appointment.scheduled_end = new_start_utc + original_duration
+        appointment.timezone = effective_timezone
+
         await session.commit()
         await session.refresh(appointment)
 

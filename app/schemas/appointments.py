@@ -72,6 +72,20 @@ class AppointmentStatusUpdateReqst(BaseModel):
     status: Literal["confirmed", "completed", "no_show"]
 
 
+class AppointmentRescheduleReqst(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_start: datetime
+
+    @field_validator("new_start")
+    @classmethod
+    def require_timezone_offset(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("New start time must inlcude a timezone offset")
+
+        return value
+
+
 class AppointmentResponse(BaseModel):
     id: int
     doctor_id: int

@@ -24,12 +24,14 @@ from app.schemas.appointments import (
     AppointmentCreateReqst,
     AppointmentResponse,
     AppointmentStatusUpdateReqst,
+    AppointmentRescheduleReqst,
 )
 from app.services.appointment_service import (
     cancel_appointment,
     change_status,
     create_appointment,
     get_appointment,
+    reschedule_appointment,
 )
 
 
@@ -228,6 +230,59 @@ async def change_appointment_status_endpoint(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
+        ) from exc
+
+    return _appointment_response(appointment)
+
+
+@router.post(
+    "/{appointment_id}/reschedule",
+    response_model=AppointmentResponse,
+)
+async def reschedule_appointment_endpoint(
+    appointment_id: int,
+    data: AppointmentRescheduleReqst,
+    now: datetime = Depends(get_now),
+    current_user: User = Depends(
+        require_roles(UserRole.OWNER, UserRole.ADMIN)
+    ),
+    session: AsyncSession = Depends(get_db),
+) -> AppointmentResponse:
+    try:
+        appointment = await reschedule_appointment(
+            session=session,
+            organization_id=current_user.organization_id,
+            appointment_id=appointment_id,
+            new_start=data.new_start,
+            now=now,
+        )
+
+    except AppointmentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Appointment not found.",
+        ) from exc
+
+    except (
+        InvalidStatusTransitionError,
+        SlotNotAvailableError,
+        InvalidSlotDateError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    except NoAppointmentTypesConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No appointment types are configured for this doctor.",
+        ) from exc
+
+    except UnknownAppointmentTypeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unknown appointment type.",
         ) from exc
 
     return _appointment_response(appointment)
