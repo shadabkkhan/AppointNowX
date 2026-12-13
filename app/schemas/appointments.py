@@ -1,6 +1,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -50,6 +51,27 @@ class AppointmentCreateReqst(BaseModel):
         return normalized or None
 
 
+class AppointmentCancelReqst(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        normalized = value.strip()
+        return normalized or None
+
+
+class AppointmentStatusUpdateReqst(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["confirmed", "completed", "no_show"]
+
+
 class AppointmentResponse(BaseModel):
     id: int
     doctor_id: int
@@ -61,5 +83,6 @@ class AppointmentResponse(BaseModel):
     currency: str
     patient_name: str
     patient_phone: str
+    cancellation_reason: str | None
 
     model_config = ConfigDict(from_attributes=True)

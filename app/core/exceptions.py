@@ -58,3 +58,12 @@ class InvalidSlotDateError(Exception):
 
 class SlotNotAvailableError(Exception):
     """Raised when the requested appointment slot is unavailable."""
+
+
+
+class AppointmentNotFoundError(Exception):
+    """Raised when the appointment doesn't exist in the current org."""
+
+
+class InvalidStatusTransitionError(Exception):
+    """Raised whrn the requested status or transition is invalid"""
