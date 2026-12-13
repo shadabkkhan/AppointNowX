@@ -51,6 +51,8 @@ async def get_free_slots(
     appointment_type: str,
     now: datetime,
     lock_bookings: bool = False,
+    exclude_appointment_id: int | None = None,
+    duration_minutes_override: int | None = None,
 ) -> dict:
     result = await session.execute(
         select(
@@ -106,6 +108,13 @@ async def get_free_slots(
     if duration_minutes is None:
         raise UnknownAppointmentTypeError
 
+    if duration_minutes_override is not None:
+        if duration_minutes_override <= 0:
+            raise ValueError("Duration override must be greater than zero.")
+
+        duration_minutes = duration_minutes_override
+
+
     weekday = WEEKDAYS[target_date.weekday()]
 
     local_day_start = datetime.combine(
@@ -132,6 +141,12 @@ async def get_free_slots(
         Appointment.scheduled_start < day_end_utc,
         Appointment.scheduled_end > day_start_utc,
     )
+
+    if exclude_appointment_id is not None:
+        booking_query = booking_query.where(
+            Appointment.id != exclude_appointment_id
+        )
+
 
     if lock_bookings:
         booking_query = booking_query.with_for_update()
