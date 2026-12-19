@@ -11,10 +11,37 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from app.routers.appointments import router as appointments_router
 
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+
+from app.ai.client import GeminiClient
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    client: GeminiClient | None = None
+
+    try:
+        client = GeminiClient(
+            api_key=settings.gemini_api_key.get_secret_value(),
+            model=settings.gemini_model,
+            timeout_seconds=settings.gemini_timeout_seconds,
+            max_retries=settings.gemini_max_retries,
+        )
+
+        app.state.gemini_client = client
+
+        yield
+
+    finally:
+        if client is not None:
+            await client.close()
+
 app = FastAPI(
     title="AppointNowX",
     description="AppointNowX - An Agentic AI dental appointment booking platform",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 @app.exception_handler(RequestValidationError)

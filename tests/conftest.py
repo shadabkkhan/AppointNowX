@@ -59,6 +59,11 @@ os.environ["JWT_SECRET_KEY"] = (
 os.environ["JWT_ALGORITHM"] = "HS256"
 os.environ["ACCESS_TOKEN_EXPIRE_MINUTES"] = "30"
 
+os.environ["GEMINI_API_KEY"] = "test-only-gemini-api-key"
+os.environ["GEMINI_MODEL"] = "test-model"
+os.environ["GEMINI_TIMEOUT_SECONDS"] = "30"
+os.environ["GEMINI_MAX_RETRIES"] = "2"
+
 @pytest.fixture(scope="session")
 def migrated_database() -> None:
     environment = os.environ.copy()
