@@ -1,10 +1,15 @@
 
+from types import SimpleNamespace
 import asyncio
 import json
 
 import pytest
 import httpx
-from google.genai import _interactions_errors as interactions_errors, errors
+from google.genai import (
+    _interactions_errors as interactions_errors,
+    errors,
+    types,
+)
 
 from app.ai.client import GeminiClient
 from app.ai.errors import (
@@ -539,3 +544,215 @@ def test_interactions_bad_request_fails_without_retry():
         )
 
     assert calls == 1
+
+
+
+def make_fake_sdk_client(response):
+    """Create a fake SDK client returning a predefined response."""
+
+    async def fake_generate_content(*, model, contents, config):
+        return response
+
+    models = SimpleNamespace(
+        generate_content=fake_generate_content,
+    )
+
+    return SimpleNamespace(
+        aio=SimpleNamespace(
+            models=models,
+            aclose=lambda: asyncio.sleep(0),
+        )
+    )
+
+
+def test_generate_with_tools_returns_text_response(monkeypatch):
+    content = types.Content(
+        role="model",
+        parts=[types.Part(text="How can I help you?")],
+    )
+
+    response = SimpleNamespace(
+        candidates=[SimpleNamespace(content=content)],
+    )
+
+    monkeypatch.setattr(
+        "app.ai.client.genai.Client",
+        lambda **kwargs: make_fake_sdk_client(response),
+    )
+
+    client = GeminiClient(
+        api_key="test-key",
+        model="test-model",
+    )
+
+    turn = run(
+        client.generate_with_tools(
+            system="You are a dental assistant.",
+            messages=[
+                {"role": "user", "parts": [{"text": "Hello"}]},
+            ],
+            declarations=[
+                types.FunctionDeclaration(name="list_doctors"),
+            ],
+        )
+    )
+
+    assert turn.text == "How can I help you?"
+    assert turn.tool_calls == []
+    assert turn.assistant_message["role"] == "model"
+
+
+def test_generate_with_tools_preserves_function_call():
+    function_call = types.FunctionCall(
+        id="call-123",
+        name="list_doctors",
+        args={"speciality": "orthodontist"},
+    )
+
+    content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                function_call=function_call,
+                thought_signature=b"test-signature",
+            )
+        ],
+    )
+
+    response = SimpleNamespace(
+        candidates=[SimpleNamespace(content=content)],
+    )
+
+    fake_sdk = make_fake_sdk_client(response)
+
+    async def fake_generate_content(*, model, contents, config):
+        assert model == "test-model"
+        assert config.automatic_function_calling.disable is True
+        assert contents[0].role == "user"
+        return response
+
+    fake_sdk.aio.models.generate_content = fake_generate_content
+
+    client = GeminiClient(
+        api_key="test-key",
+        model="test-model",
+    )
+    client._client = fake_sdk
+
+    turn = run(
+        client.generate_with_tools(
+            system="You are a dental assistant.",
+            messages=[
+                {"role": "user", "parts": [{"text": "Find an orthodontist"}]},
+            ],
+            declarations=[
+                types.FunctionDeclaration(name="list_doctors"),
+            ],
+        )
+    )
+
+    assert len(turn.tool_calls) == 1
+    assert turn.tool_calls[0].id == "call-123"
+    assert turn.tool_calls[0].name == "list_doctors"
+    assert turn.tool_calls[0].arguments == {
+        "speciality": "orthodontist",
+    }
+
+    restored = types.Content.model_validate(
+        turn.assistant_message
+    )
+
+    assert restored.parts[0].thought_signature == b"test-signature"
+    assert restored.parts[0].function_call.id == "call-123"
+
+
+def test_generate_with_tools_supports_multiple_function_calls():
+    content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                function_call=types.FunctionCall(
+                    id="call-1",
+                    name="list_doctors",
+                    args={"speciality": "dentist"},
+                )
+            ),
+            types.Part(
+                function_call=types.FunctionCall(
+                    id="call-2",
+                    name="find_available_slots",
+                    args={
+                        "doctor_id": 10,
+                        "date": "2026-12-22",
+                        "appointment_type": "cleaning",
+                    },
+                )
+            ),
+        ],
+    )
+
+    response = SimpleNamespace(
+        candidates=[SimpleNamespace(content=content)],
+    )
+
+    client = GeminiClient(
+        api_key="test-key",
+        model="test-model",
+    )
+    client._client = make_fake_sdk_client(response)
+
+    turn = run(
+        client.generate_with_tools(
+            system="You are a dental assistant.",
+            messages=[
+                {"role": "user", "parts": [{"text": "Find slots"}]},
+            ],
+            declarations=[
+                types.FunctionDeclaration(name="list_doctors"),
+                types.FunctionDeclaration(name="find_available_slots"),
+            ],
+        )
+    )
+
+    assert len(turn.tool_calls) == 2
+    assert turn.tool_calls[0].id == "call-1"
+    assert turn.tool_calls[1].id == "call-2"
+    assert turn.tool_calls[1].arguments["doctor_id"] == 10
+
+
+@pytest.mark.parametrize(
+    "candidates",
+    [
+        [],
+        [SimpleNamespace(content=None)],
+        [
+            SimpleNamespace(
+                content=types.Content(
+                    role="model",
+                    parts=[],
+                )
+            )
+        ],
+    ],
+)
+def test_generate_with_tools_rejects_empty_responses(candidates):
+    response = SimpleNamespace(candidates=candidates)
+
+    client = GeminiClient(
+        api_key="test-key",
+        model="test-model",
+    )
+    client._client = make_fake_sdk_client(response)
+
+    with pytest.raises(AIResponseInvalidError):
+        run(
+            client.generate_with_tools(
+                system="You are a dental assistant.",
+                messages=[
+                    {"role": "user", "parts": [{"text": "Find a doctor"}]},
+                ],
+                declarations=[
+                    types.FunctionDeclaration(name="list_doctors"),
+                ],
+            )
+        )

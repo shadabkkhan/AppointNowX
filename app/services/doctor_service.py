@@ -17,6 +17,8 @@ from app.core.exceptions import (
     DoctorNotFoundError,
 )
 
+from app.models.organization import Organization
+
 
 async def create_doctor(
         session: AsyncSession,
@@ -275,3 +277,65 @@ async def list_doctors(
     total = count_result.scalar_one()
 
     return rows, total
+
+
+async def list_bookable_doctors(
+    session: AsyncSession,
+    organization_id: int,
+    speciality: str | None = None,
+) -> list[dict[str, object]]:
+
+    from app.services.availability_service import (
+        get_effective_appointment_durations,
+    )
+    conditions: list[ColumnElement[bool]] = [
+        Doctor.organization_id == organization_id,
+        User.is_active.is_(True),
+        Doctor.on_leave.is_(False),
+    ]
+
+    if speciality is not None and speciality.strip():
+        conditions.append(
+            func.lower(Doctor.speciality).contains(
+                speciality.strip().lower(),
+                autoescape=True,
+            )
+        )
+
+    statement = (
+        select(Doctor, Organization.appointment_duration)
+        .join(User, Doctor.user_id == User.id)
+        .join(
+            Organization,
+            Doctor.organization_id == Organization.id,
+        )
+        .where(*conditions)
+        .order_by(Doctor.name, Doctor.id)
+        .limit(20)
+    )
+
+    result = await session.execute(statement)
+
+    doctors: list[dict[str, object]] = []
+
+    for doctor, organization_durations in result.all():
+        effective_durations = get_effective_appointment_durations(
+            doctor,
+            organization_durations,
+        )
+
+        appointment_types = list(effective_durations.keys())
+
+        if not appointment_types:
+            continue
+
+        doctors.append(
+            {
+                "id": doctor.id,
+                "name": doctor.name,
+                "speciality": doctor.speciality,
+                "appointment_types": appointment_types,
+            }
+        )
+
+    return doctors

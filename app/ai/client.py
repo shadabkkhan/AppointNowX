@@ -16,6 +16,8 @@ from app.ai.errors import (
     AIUnavailableError,
 )
 
+from app.ai.booking_agent import LLMTurn, ToolCall
+
 logger = logging.getLogger(__name__)
 
 RawGeminiCall = Callable[
@@ -58,9 +60,10 @@ class GeminiClient:
             self._client = genai.Client(
                 api_key=api_key,
                 http_options=types.HttpOptions(
+                    timeout=int(timeout_seconds * 1000),
                     retry_options=types.HttpRetryOptions(
                         attempts=1,
-                    )
+                    ),
                 ),
             )
 
@@ -272,6 +275,196 @@ class GeminiClient:
             delay += random.uniform(0, 0.25)
 
             await asyncio.sleep(delay)
+
+
+
+    async def generate_with_tools(
+        self,
+        system: str,
+        messages: list[dict[str, Any]],
+        declarations: list[types.FunctionDeclaration],
+    ) -> LLMTurn:
+        """Generate one model turn with manual function calling."""
+
+        if not system.strip():
+            raise ValueError("System prompt cannot be empty.")
+
+        if not messages:
+            raise ValueError("Messages cannot be empty.")
+
+        if not declarations:
+            raise ValueError("Tool declarations cannot be empty.")
+
+        if self._client is None:
+            raise AIServiceError(
+                "Gemini tool calling requires an initialized SDK client."
+            )
+
+        contents: list[types.Content] = []
+
+        for message in messages:
+            try:
+                contents.append(
+                    types.Content.model_validate(message)
+                )
+            except ValidationError:
+                raise AIResponseInvalidError(
+                    "Invalid conversation message."
+                ) from None
+
+        config = types.GenerateContentConfig(
+            system_instruction=system,
+            tools=[
+                types.Tool(
+                    function_declarations=declarations,
+                )
+            ],
+            automatic_function_calling=(
+                types.AutomaticFunctionCallingConfig(
+                    disable=True,
+                )
+            ),
+        )
+
+        transient_retries = 0
+
+        while True:
+            try:
+                response = await self._client.aio.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=config,
+                )
+
+                if not response.candidates:
+                    raise AIResponseInvalidError(
+                        "Gemini returned no candidates."
+                    )
+
+                model_content = response.candidates[0].content
+
+                if model_content is None or not model_content.parts:
+                    raise AIResponseInvalidError(
+                        "Gemini returned an empty model response."
+                    )
+
+                tool_calls: list[ToolCall] = []
+                text_parts: list[str] = []
+
+                for part in model_content.parts:
+                    if part.function_call is not None:
+                        function_call = part.function_call
+
+                        if not function_call.name:
+                            raise AIResponseInvalidError(
+                                "Gemini returned a tool call without a name."
+                            )
+
+                        arguments = function_call.args or {}
+
+                        if not isinstance(arguments, dict):
+                            raise AIResponseInvalidError(
+                                "Gemini returned invalid tool arguments."
+                            )
+
+                        tool_calls.append(
+                            ToolCall(
+                                id=function_call.id,
+                                name=function_call.name,
+                                arguments=arguments,
+                            )
+                        )
+
+                    elif part.text:
+                        text_parts.append(part.text)
+
+                assistant_message = model_content.model_dump(
+                    exclude_none=True,
+                    mode="python",
+                )
+
+                return LLMTurn(
+                    text=(
+                        "\n".join(text_parts)
+                        if text_parts
+                        else None
+                    ),
+                    tool_calls=tool_calls,
+                    assistant_message=assistant_message,
+                )
+
+            except AIResponseInvalidError:
+                raise
+
+            except interactions_errors.APIConnectionError:
+                if transient_retries >= self.max_retries:
+                    logger.error(
+                        "Gemini tool connection retries exhausted."
+                    )
+                    raise AIUnavailableError(
+                        "Gemini service is unavailable."
+                    ) from None
+
+                transient_retries += 1
+
+            except (interactions_errors.APIError, errors.APIError) as exc:
+                status_code = getattr(
+                    exc,
+                    "status_code",
+                    None,
+                )
+
+                if status_code is None:
+                    status_code = getattr(exc, "code", None)
+
+                if status_code == 429:
+                    if transient_retries >= self.max_retries:
+                        raise AIRateLimitedError(
+                            "Gemini rate limit exceeded."
+                        ) from None
+
+                elif (
+                    status_code is not None
+                    and 500 <= status_code <= 599
+                ):
+                    if transient_retries >= self.max_retries:
+                        raise AIUnavailableError(
+                            "Gemini service is unavailable."
+                        ) from None
+
+                else:
+                    logger.error(
+                        "Gemini tool request rejected; status=%s.",
+                        status_code,
+                    )
+                    raise AIServiceError(
+                        "Gemini request failed."
+                    ) from None
+
+                transient_retries += 1
+
+            except (httpx.TransportError, TimeoutError):
+                if transient_retries >= self.max_retries:
+                    raise AIUnavailableError(
+                        "Gemini service is unavailable."
+                    ) from None
+
+                transient_retries += 1
+
+            logger.warning(
+                "Gemini tool request retry %d/%d.",
+                transient_retries,
+                self.max_retries,
+            )
+
+            delay = min(
+                2 ** (transient_retries - 1),
+                8,
+            )
+            delay += random.uniform(0, 0.25)
+
+            await asyncio.sleep(delay)
+
 
     async def close(self) -> None:
         """Close the asynchronous Gemini client."""
