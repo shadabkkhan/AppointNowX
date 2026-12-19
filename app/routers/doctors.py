@@ -337,7 +337,7 @@ async def read_doctor_slots(
         UnknownAppointmentTypeError,
     ) as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Invalid date or appointment type.",
         ) from exc
 

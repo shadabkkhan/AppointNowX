@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     jwt_secret_key: SecretStr = Field(min_length=32)
     jwt_algorithm: Literal["HS256"] = "HS256"
     access_token_expire_minutes: int = Field(default=30, gt=0)
+    gemini_api_key: SecretStr
+    gemini_model: str
+    gemini_timeout_seconds: int = Field(default=30, gt=0)
+    gemini_max_retries: int = Field(default=2, ge=0, le=5 )
 
 
 settings = Settings()

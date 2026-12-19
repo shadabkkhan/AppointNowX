@@ -102,13 +102,13 @@ async def create_appointment_endpoint(
 
     except UnknownAppointmentTypeError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Unknown appointment type.",
         ) from exc
 
     except InvalidSlotDateError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Appointment date must be within the next 60 days.",
         ) from exc
 
@@ -281,7 +281,7 @@ async def reschedule_appointment_endpoint(
 
     except UnknownAppointmentTypeError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Unknown appointment type.",
         ) from exc
 
