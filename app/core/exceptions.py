@@ -44,6 +44,7 @@ class AdminSelfModificationError(Exception):
     pass
 
 
+
 class NoAppointmentTypesConfiguredError(Exception):
     """Raised when no appointment durations are configured."""
 
@@ -51,9 +52,22 @@ class NoAppointmentTypesConfiguredError(Exception):
 class UnknownAppointmentTypeError(Exception):
     """Raised when an appointment type is not configured."""
 
+    def __init__(self, available_types: tuple[str, ...] = ()) -> None:
+        self.available_types = available_types
+        super().__init__("Unknown appointment type.")
+
 
 class InvalidSlotDateError(Exception):
-    """Raised when the requested slot date is outside the allowed range."""
+    """Base exception for dates outside the allowed booking range."""
+
+
+class SlotDateInPastError(InvalidSlotDateError):
+    """Raised when the requested date is in the past."""
+
+
+class SlotDateTooFarError(InvalidSlotDateError):
+    """Raised when the requested date exceeds the booking window."""
+
 
 
 class SlotNotAvailableError(Exception):

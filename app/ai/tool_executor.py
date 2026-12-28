@@ -1,8 +1,16 @@
 
 import logging
-from datetime import datetime
+import re
+import secrets
+
+from collections.abc import Callable
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.tools import (
@@ -14,9 +22,13 @@ from app.core.exceptions import (
     DoctorNotFoundError,
     InvalidSlotDateError,
     NoAppointmentTypesConfiguredError,
+    SlotDateInPastError,
+    SlotDateTooFarError,
     SlotNotAvailableError,
     UnknownAppointmentTypeError,
 )
+from app.models.doctor import Doctor
+from app.models.organization import Organization
 from app.schemas.appointments import AppointmentCreateReqst
 from app.services.appointment_service import create_appointment
 from app.services.doctor_service import list_bookable_doctors
@@ -26,7 +38,68 @@ from app.services.slot_service import get_free_slots
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_CALLS = 6
-MAX_RETURNED_SLOTS = 12
+MAX_RETURNED_SLOTS = 6
+CONFIRMATION_TTL = timedelta(minutes=10)
+
+
+@dataclass(frozen=True, slots=True)
+class PendingBooking:
+    """Validated booking awaiting patient confirmation."""
+
+    arguments: BookAppointmentArgs
+    confirmation_code: str
+    expires_at: datetime
+
+
+def _select_suggested_slots(
+    slots: list[datetime],
+    limit: int = MAX_RETURNED_SLOTS,
+) -> list[datetime]:
+    """
+    Select a small distributed set of available appointment slots.
+
+    Prefer the earliest available slot from each distinct hour.
+    If fewer than `limit` distinct hours are available, fill the
+    remaining suggestions with the earliest unselected slots.
+    """
+
+    if limit <= 0 or not slots:
+        return []
+
+    ordered_slots = sorted(slots)
+
+    selected: list[datetime] = []
+    selected_set: set[datetime] = set()
+    selected_hours: set[tuple[int, int, int, int]] = set()
+
+    for slot in ordered_slots:
+        hour_key = (
+            slot.year,
+            slot.month,
+            slot.day,
+            slot.hour,
+        )
+
+        if hour_key in selected_hours:
+            continue
+
+        selected.append(slot)
+        selected_set.add(slot)
+        selected_hours.add(hour_key)
+
+        if len(selected) == limit:
+            return selected
+
+    for slot in ordered_slots:
+        if slot in selected_set:
+            continue
+
+        selected.append(slot)
+
+        if len(selected) == limit:
+            break
+
+    return sorted(selected)
 
 
 class ToolExecutor:
@@ -37,6 +110,7 @@ class ToolExecutor:
         session: AsyncSession,
         organization_id: int,
         now: datetime,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if organization_id <= 0:
             raise ValueError("organization_id must be positive.")
@@ -50,6 +124,43 @@ class ToolExecutor:
 
         self._tool_calls = 0
         self._booking_completed = False
+        self._current_user_message = ""
+        self._pending_booking: PendingBooking | None = None
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._invalidated_pending_booking: PendingBooking | None = None
+        self._booking_confirmation_rejected_this_turn = False
+
+
+    def set_current_user_message(self, message: str) -> None:
+        """Receive the actual latest patient message from the agent layer."""
+
+        self._current_user_message = message.strip()
+        self._booking_confirmation_rejected_this_turn = False
+        self._tool_calls = 0
+
+        pending = self._pending_booking
+
+        if pending is None:
+            return
+
+        match = re.fullmatch(
+            r"CONFIRM\s+([A-F0-9]{8})",
+            self._current_user_message,
+            flags=re.IGNORECASE,
+        )
+
+        valid_confirmation = (
+            match is not None
+            and secrets.compare_digest(
+                match.group(1).upper(),
+                pending.confirmation_code,
+            )
+        )
+
+        if not valid_confirmation:
+            self._invalidated_pending_booking = pending
+            self._pending_booking = None
+
 
     async def execute(
         self,
@@ -128,6 +239,11 @@ class ToolExecutor:
 
             slots = availability["slots"]
 
+            suggested_slots = _select_suggested_slots(
+                slots,
+                limit=MAX_RETURNED_SLOTS,
+            )
+
             return {
                 "ok": True,
                 "doctor_id": availability["doctor_id"],
@@ -137,8 +253,10 @@ class ToolExecutor:
                 "duration_minutes": availability["duration_minutes"],
                 "slots": [
                     slot.isoformat()
-                    for slot in slots[:MAX_RETURNED_SLOTS]
+                    for slot in suggested_slots
                 ],
+                "total_slots": len(slots),
+                "truncated": len(slots) > len(suggested_slots),
                 "blocked_reason": availability["blocked_reason"],
             }
 
@@ -148,17 +266,102 @@ class ToolExecutor:
         except DoctorNotFoundError:
             return self._domain_error("doctor_not_found")
 
-        except UnknownAppointmentTypeError:
-            return self._domain_error("unknown_appointment_type")
+        except UnknownAppointmentTypeError as exc:
+            return {
+                "ok": False,
+                "error": "unknown_appointment_type",
+                "available_types": list(exc.available_types),
+            }
 
         except NoAppointmentTypesConfiguredError:
             return self._domain_error("no_appointment_types")
+
+        except SlotDateInPastError:
+            return self._domain_error("date_in_past")
+
+        except SlotDateTooFarError:
+            return self._domain_error("date_too_far")
 
         except InvalidSlotDateError:
             return self._domain_error("invalid_date")
 
         except Exception:
             return self._handle_unexpected_error("find_available_slots")
+
+    async def _prepare_booking_confirmation(
+        self,
+        args: BookAppointmentArgs,
+    ) -> dict[str, object]:
+        """Validate booking details and prepare a trusted confirmation summary."""
+
+        doctor_result = await self.session.execute(
+            select(Doctor, Organization.timezone)
+            .join(
+                Organization,
+                Organization.id == Doctor.organization_id,
+            )
+            .where(
+                Doctor.id == args.doctor_id,
+                Doctor.organization_id == self.organization_id,
+            )
+        )
+
+        row = doctor_result.one_or_none()
+
+        if row is None:
+            return self._domain_error("doctor_not_found")
+
+        doctor, organization_timezone = row
+
+        effective_timezone = (
+            doctor.timezone or organization_timezone
+        )
+
+        doctor_timezone = ZoneInfo(effective_timezone)
+        requested_start = args.start.astimezone(doctor_timezone)
+
+        availability = await get_free_slots(
+            session=self.session,
+            organization_id=self.organization_id,
+            doctor_id=args.doctor_id,
+            target_date=requested_start.date(),
+            appointment_type=args.appointment_type,
+            now=self.now,
+        )
+
+        if not any(
+            requested_start == available_slot
+            for available_slot in availability["slots"]
+        ):
+            return self._domain_error("slot_not_available")
+
+        patient = args.to_patient_info()
+
+        confirmation_code = secrets.token_hex(4).upper()
+
+        self._pending_booking = PendingBooking(
+            arguments=args,
+            confirmation_code=confirmation_code,
+            expires_at=self._clock() + CONFIRMATION_TTL,
+        )
+
+        return {
+            "ok": True,
+            "confirmation_required": True,
+            "summary": {
+                "doctor": doctor.name,
+                "appointment_type": args.appointment_type,
+                "date": requested_start.date().isoformat(),
+                "time": requested_start.strftime("%I:%M %p"),
+                "timezone": effective_timezone,
+                "patient_name": patient.name,
+                "patient_phone": patient.phone,
+            },
+            "confirmation_code": confirmation_code,
+            "expires_in_minutes": int(
+                CONFIRMATION_TTL.total_seconds() // 60
+            ),
+        }
 
     async def _execute_booking(
         self,
@@ -167,11 +370,56 @@ class ToolExecutor:
         try:
             args = BookAppointmentArgs.model_validate(arguments)
 
+            if self._booking_confirmation_rejected_this_turn:
+                return self._domain_error("confirmation_not_received")
+
+            pending = self._pending_booking
+
+            if pending is None:
+                invalidated = self._invalidated_pending_booking
+
+                if invalidated is not None:
+                    self._booking_confirmation_rejected_this_turn = True
+
+                    if args != invalidated.arguments:
+                        self._invalidated_pending_booking = None
+                        return self._domain_error("booking_details_changed")
+
+                    return self._domain_error("confirmation_not_received")
+
+                return await self._prepare_booking_confirmation(args)
+
+            if self._clock() >= pending.expires_at:
+                self._pending_booking = None
+                self._invalidated_pending_booking = None
+                return self._domain_error("confirmation_expired")
+
+            if args != pending.arguments:
+                self._pending_booking = None
+                return self._domain_error("booking_details_changed")
+
+            match = re.fullmatch(
+                r"confirm\s+([A-F0-9]{8})",
+                self._current_user_message,
+                flags=re.IGNORECASE,
+            )
+
+            if (
+                match is None
+                or not secrets.compare_digest(
+                    match.group(1).upper(),
+                    pending.confirmation_code,
+                )
+            ):
+                return self._domain_error("confirmation_not_received")
+
+            self._pending_booking = None
+
             booking_data = AppointmentCreateReqst(
-                doctor_id=args.doctor_id,
-                appointment_type=args.appointment_type,
-                start=args.start,
-                patient=args.to_patient_info(),
+                doctor_id=pending.arguments.doctor_id,
+                appointment_type=pending.arguments.appointment_type,
+                start=pending.arguments.start,
+                patient=pending.arguments.to_patient_info(),
             )
 
             appointment = await create_appointment(
@@ -181,7 +429,6 @@ class ToolExecutor:
                 now=self.now,
             )
 
-            # Mark only after the service has successfully committed.
             self._booking_completed = True
 
             return {
@@ -201,24 +448,44 @@ class ToolExecutor:
             }
 
         except ValidationError as exc:
+            self._pending_booking = None
+            self._invalidated_pending_booking = None
             return self._invalid_arguments(exc)
 
         except DoctorNotFoundError:
+            self._pending_booking = None
             return self._domain_error("doctor_not_found")
 
         except SlotNotAvailableError:
+            self._pending_booking = None
             return self._domain_error("slot_not_available")
 
-        except UnknownAppointmentTypeError:
-            return self._domain_error("unknown_appointment_type")
+        except UnknownAppointmentTypeError as exc:
+            self._pending_booking = None
+            return {
+                "ok": False,
+                "error": "unknown_appointment_type",
+                "available_types": list(exc.available_types),
+            }
 
         except NoAppointmentTypesConfiguredError:
+            self._pending_booking = None
             return self._domain_error("no_appointment_types")
 
+        except SlotDateInPastError:
+            self._pending_booking = None
+            return self._domain_error("date_in_past")
+
+        except SlotDateTooFarError:
+            self._pending_booking = None
+            return self._domain_error("date_too_far")
+
         except InvalidSlotDateError:
+            self._pending_booking = None
             return self._domain_error("invalid_date")
 
         except Exception:
+            self._pending_booking = None
             return self._handle_unexpected_error("book_appointment")
 
     @staticmethod
