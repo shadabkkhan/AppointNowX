@@ -1,5 +1,5 @@
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -8,11 +8,18 @@ from sqlalchemy import func, select
 
 from app.ai.booking_agent import (
     LLMTurn,
+    OUT_OF_SCOPE_MESSAGE,
     SAFE_FALLBACK_MESSAGE,
     ToolCall,
+    _is_unrelated_request,
     run_booking_agent,
 )
-from app.ai.tool_executor import MAX_TOOL_CALLS, ToolExecutor
+from app.ai.tool_executor import (
+    MAX_TOOL_CALLS,
+    MAX_RETURNED_SLOTS,
+    ToolExecutor,
+    _select_suggested_slots,
+)
 from app.core.tokens import create_access_token
 from app.models.appointment import Appointment
 from app.models.doctor import Doctor
@@ -128,6 +135,65 @@ async def configure_doctor(
     return doctor
 
 
+class MutableClock:
+    """Mutable clock for deterministic confirmation-expiry tests."""
+
+    def __init__(self, current: datetime) -> None:
+        self.current = current
+
+    def __call__(self) -> datetime:
+        return self.current
+
+
+async def create_booking_test_context(
+    client,
+    db_session,
+    *,
+    clock: TestClock,
+):
+    """Create an organization, configured doctor, and booking executor."""
+
+    owner = await make_user(
+        db_session,
+        role=UserRole.OWNER,
+    )
+
+    doctor_id = await create_doctor(client, owner)
+    await configure_doctor(db_session, doctor_id)
+
+    executor = ToolExecutor(
+        session=db_session,
+        organization_id=owner.organization_id,
+        now=FIXED_NOW,
+        clock=clock,
+    )
+
+    booking_arguments = {
+        "doctor_id": doctor_id,
+        "appointment_type": "consultation",
+        "start": BOOKING_START,
+        "patient_name": "Test Patient",
+        "patient_phone": "9876543210",
+    }
+
+    return owner, doctor_id, executor, booking_arguments
+
+
+async def get_booking_count(
+    db_session,
+    organization_id: int,
+    doctor_id: int,
+) -> int:
+    return await db_session.scalar(
+        select(func.count())
+        .select_from(Appointment)
+        .where(
+            Appointment.organization_id == organization_id,
+            Appointment.doctor_id == doctor_id,
+        )
+    )
+
+
 def model_tool_turn(
     name: str,
     arguments: dict,
@@ -165,6 +231,59 @@ def model_text_turn(text: str) -> LLMTurn:
     )
 
 
+def test_slot_selection_prefers_distinct_hours() -> None:
+    slots = [
+        datetime(2026, 12, 21, 9, 0),
+        datetime(2026, 12, 21, 9, 15),
+        datetime(2026, 12, 21, 9, 30),
+        datetime(2026, 12, 21, 10, 0),
+        datetime(2026, 12, 21, 10, 15),
+        datetime(2026, 12, 21, 11, 0),
+        datetime(2026, 12, 21, 12, 0),
+        datetime(2026, 12, 21, 14, 0),
+        datetime(2026, 12, 21, 15, 0),
+    ]
+
+    result = _select_suggested_slots(slots)
+
+    assert result == [
+        datetime(2026, 12, 21, 9, 0),
+        datetime(2026, 12, 21, 10, 0),
+        datetime(2026, 12, 21, 11, 0),
+        datetime(2026, 12, 21, 12, 0),
+        datetime(2026, 12, 21, 14, 0),
+        datetime(2026, 12, 21, 15, 0),
+    ]
+
+
+def test_slot_selection_fills_remaining_suggestions() -> None:
+    slots = [
+        datetime(2026, 12, 21, 9, 0),
+        datetime(2026, 12, 21, 9, 15),
+        datetime(2026, 12, 21, 9, 30),
+        datetime(2026, 12, 21, 9, 45),
+    ]
+
+    result = _select_suggested_slots(slots)
+
+    assert result == slots
+
+
+def test_slot_selection_respects_limit_and_empty_input() -> None:
+    slots = [
+        datetime(2026, 12, 21, hour, 0)
+        for hour in range(9, 17)
+    ]
+
+    result = _select_suggested_slots(slots)
+
+    assert len(result) == MAX_RETURNED_SLOTS
+    assert result == slots[:MAX_RETURNED_SLOTS]
+    assert _select_suggested_slots([]) == []
+    assert _select_suggested_slots(slots, limit=0) == []
+
+
+
 async def test_agent_completes_doctor_listing_slot_search_and_booking(
     client,
     db_session,
@@ -183,7 +302,15 @@ async def test_agent_completes_doctor_listing_slot_search_and_booking(
         now=FIXED_NOW,
     )
 
-    llm = FakeLLM(
+    booking_arguments = {
+        "doctor_id": doctor_id,
+        "appointment_type": "consultation",
+        "start": BOOKING_START,
+        "patient_name": "Test Patient",
+        "patient_phone": "9876543210",
+    }
+
+    initial_llm = FakeLLM(
         [
             model_tool_turn(
                 "list_doctors",
@@ -201,23 +328,17 @@ async def test_agent_completes_doctor_listing_slot_search_and_booking(
             ),
             model_tool_turn(
                 "book_appointment",
-                {
-                    "doctor_id": doctor_id,
-                    "appointment_type": "consultation",
-                    "start": BOOKING_START,
-                    "patient_name": "Test Patient",
-                    "patient_phone": "9876543210",
-                },
+                booking_arguments,
                 call_id="book-1",
             ),
             model_text_turn(
-                "Your appointment has been booked successfully."
+                "Please review the appointment details and confirm."
             ),
         ]
     )
 
-    result = await run_booking_agent(
-        llm=llm,
+    initial_result = await run_booking_agent(
+        llm=initial_llm,
         executor=executor,
         messages=[
             {
@@ -229,8 +350,53 @@ async def test_agent_completes_doctor_listing_slot_search_and_booking(
         clinic_timezone="Asia/Kolkata",
     )
 
-    assert result == "Your appointment has been booked successfully."
-    assert len(llm.calls) == 4
+    assert "confirm" in initial_result.lower()
+    assert len(initial_llm.calls) == 4
+    assert executor._pending_booking is not None
+
+    appointment_count = await db_session.scalar(
+        select(func.count())
+        .select_from(Appointment)
+        .where(
+            Appointment.organization_id == owner.organization_id,
+            Appointment.doctor_id == doctor_id,
+        )
+    )
+
+    assert appointment_count == 0
+
+    confirmation_code = executor._pending_booking.confirmation_code
+
+    confirmation_llm = FakeLLM(
+        [
+            model_tool_turn(
+                "book_appointment",
+                booking_arguments,
+                call_id="book-confirm-1",
+            ),
+            model_text_turn(
+                "Your appointment has been booked successfully."
+            ),
+        ]
+    )
+
+    confirmation_result = await run_booking_agent(
+        llm=confirmation_llm,
+        executor=executor,
+        messages=[
+            {
+                "role": "user",
+                "parts": [{"text": f"CONFIRM {confirmation_code}"}],
+            }
+        ],
+        today=FIXED_NOW.date(),
+        clinic_timezone="Asia/Kolkata",
+    )
+
+    assert confirmation_result == (
+        "Your appointment has been booked successfully."
+    )
+    assert len(confirmation_llm.calls) == 2
 
     appointment_count = await db_session.scalar(
         select(func.count())
@@ -324,6 +490,7 @@ async def test_executor_rejects_model_supplied_organization_id(
     assert "organization_id" in result["fields"]
 
 
+
 async def test_second_executor_cannot_double_book_an_occupied_slot(
     client,
     db_session,
@@ -356,6 +523,19 @@ async def test_second_executor_cannot_double_book_an_occupied_slot(
     )
 
     assert first_result["ok"] is True
+    assert first_result["confirmation_required"] is True
+
+    first_executor.set_current_user_message(
+        f"CONFIRM {first_result['confirmation_code']}"
+    )
+
+    confirmed_result = await first_executor.execute(
+        "book_appointment",
+        booking_arguments,
+    )
+
+    assert confirmed_result["ok"] is True
+    assert confirmed_result.get("appointment") is not None
 
     second_executor = ToolExecutor(
         session=db_session,
@@ -406,6 +586,19 @@ async def test_executor_allows_only_one_successful_booking_per_instance(
     )
 
     assert first_result["ok"] is True
+    assert first_result["confirmation_required"] is True
+
+    executor.set_current_user_message(
+        f"CONFIRM {first_result['confirmation_code']}"
+    )
+
+    confirmed_result = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert confirmed_result["ok"] is True
+    assert confirmed_result.get("appointment") is not None
 
     second_result = await executor.execute(
         "book_appointment",
@@ -579,3 +772,579 @@ async def test_agent_does_not_modify_original_messages():
             "parts": [{"text": "Find a doctor."}],
         }
     ]
+
+
+async def test_agent_preserves_complete_conversation_history():
+    user_message = {
+        "role": "user",
+        "parts": [{"text": "Find a doctor."}],
+    }
+
+    conversation_history = [user_message]
+
+    final_assistant_message = {
+        "role": "model",
+        "parts": [{"text": "Here are the available doctors."}],
+    }
+
+    llm = FakeLLM(
+        [
+            model_tool_turn(
+                "list_doctors",
+                {},
+            ),
+            LLMTurn(
+                text="Here are the available doctors.",
+                tool_calls=[],
+                assistant_message=final_assistant_message,
+            ),
+        ]
+    )
+
+    result = await run_booking_agent(
+        llm=llm,
+        executor=FakeExecutor(),
+        messages=conversation_history,
+        today=FIXED_NOW.date(),
+        clinic_timezone="Asia/Kolkata",
+        conversation_history=conversation_history,
+    )
+
+    assert result == "Here are the available doctors."
+    assert len(conversation_history) == 4
+
+    assert conversation_history[0] == user_message
+
+    assert conversation_history[1]["role"] == "model"
+    assert "function_call" in conversation_history[1]["parts"][0]
+
+    function_response = conversation_history[2]["parts"][0][
+        "function_response"
+    ]
+    assert function_response["name"] == "list_doctors"
+    assert function_response["response"] == {"ok": True}
+
+    assert conversation_history[3] == final_assistant_message
+
+
+async def test_unrelated_java_request_does_not_call_llm_or_tools():
+    llm = FakeLLM([])
+    executor = FakeExecutor()
+
+    result = await run_booking_agent(
+        llm=llm,
+        executor=executor,
+        messages=[
+            {
+                "role": "user",
+                "parts": [{"text": "Explain Java OOP concepts."}],
+            }
+        ],
+        today=FIXED_NOW.date(),
+        clinic_timezone="Asia/Kolkata",
+    )
+
+    assert result == OUT_OF_SCOPE_MESSAGE
+    assert llm.calls == []
+    assert executor.calls == []
+
+
+async def test_unrelated_request_invalidates_pending_booking_confirmation(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True
+    assert preparation["confirmation_required"] is True
+
+    confirmation_code = preparation["confirmation_code"]
+    assert executor._pending_booking is not None
+
+    # An unrelated request must invalidate the pending confirmation.
+    unrelated_llm = FakeLLM([])
+
+    unrelated_result = await run_booking_agent(
+        llm=unrelated_llm,
+        executor=executor,
+        messages=[
+            {
+                "role": "user",
+                "parts": [{"text": "Explain Java OOP concepts."}],
+            }
+        ],
+        today=FIXED_NOW.date(),
+        clinic_timezone="Asia/Kolkata",
+    )
+
+    assert unrelated_result == OUT_OF_SCOPE_MESSAGE
+    assert unrelated_llm.calls == []
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is not None
+
+    # Sending the original confirmation code must not book the appointment.
+    confirmation_history = [
+        {
+            "role": "user",
+            "parts": [{"text": f"CONFIRM {confirmation_code}"}],
+        }
+    ]
+
+    confirmation_llm = FakeLLM(
+        [
+            model_tool_turn(
+                "book_appointment",
+                arguments,
+                call_id="book-after-unrelated",
+            ),
+            model_text_turn(
+                "I cannot confirm that booking."
+            ),
+        ]
+    )
+
+    await run_booking_agent(
+        llm=confirmation_llm,
+        executor=executor,
+        messages=confirmation_history,
+        today=FIXED_NOW.date(),
+        clinic_timezone="Asia/Kolkata",
+        conversation_history=confirmation_history,
+    )
+
+    assert len(confirmation_llm.calls) == 2
+
+    tool_response = next(
+        part["function_response"]
+        for message in confirmation_history
+        for part in message.get("parts", [])
+        if "function_response" in part
+    )
+
+    assert tool_response["response"] == {
+        "ok": False,
+        "error": "confirmation_not_received",
+    }
+
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is not None
+
+    assert await get_booking_count(
+        db_session,
+        owner.organization_id,
+        doctor_id,
+    ) == 0
+
+
+async def test_dental_request_is_not_blocked_by_scope_guard():
+    llm = FakeLLM(
+        [model_text_turn("What type of dental appointment do you need?")]
+    )
+    executor = FakeExecutor()
+
+    result = await run_booking_agent(
+        llm=llm,
+        executor=executor,
+        messages=[
+            {
+                "role": "user",
+                "parts": [{"text": "I have a toothache."}],
+            }
+        ],
+        today=FIXED_NOW.date(),
+        clinic_timezone="Asia/Kolkata",
+    )
+
+    assert result == "What type of dental appointment do you need?"
+    assert len(llm.calls) == 1
+    assert executor.calls == []
+
+
+def test_scope_guard_recognizes_unrelated_topics():
+    assert _is_unrelated_request("Teach me Java.")
+    assert _is_unrelated_request("Explain object oriented programming.")
+    assert _is_unrelated_request("Help me with Spring Boot.")
+
+    assert not _is_unrelated_request("I need a dental appointment.")
+    assert not _is_unrelated_request("My tooth hurts.")
+    assert not _is_unrelated_request("What are your clinic hours?")
+    assert not _is_unrelated_request("Hello")
+
+
+
+async def test_executor_rejects_wrong_confirmation_code(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True
+    assert preparation["confirmation_required"] is True
+
+    correct_code = preparation["confirmation_code"]
+    wrong_code = (
+        "00000000"
+        if correct_code != "00000000"
+        else "FFFFFFFF"
+    )
+
+    executor.set_current_user_message(
+        f"CONFIRM {wrong_code}"
+    )
+
+    result = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert result == {
+        "ok": False,
+        "error": "confirmation_not_received",
+    }
+
+    assert executor._pending_booking is None
+
+    assert await get_booking_count(
+        db_session,
+        owner.organization_id,
+        doctor_id,
+    ) == 0
+
+
+async def test_executor_rejects_non_confirmation_message(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True
+
+    executor.set_current_user_message(
+        "I want to change my appointment."
+    )
+
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is not None
+
+    result = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert result == {
+        "ok": False,
+        "error": "confirmation_not_received",
+    }
+
+    assert executor._invalidated_pending_booking is not None
+
+    assert await get_booking_count(
+        db_session,
+        owner.organization_id,
+        doctor_id,
+    ) == 0
+
+
+
+
+async def test_executor_preserves_invalidated_booking_across_turns(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True, preparation
+    original_code = preparation["confirmation_code"]
+
+    # Patient enters the code without the required CONFIRM prefix.
+    executor.set_current_user_message(original_code)
+
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is not None
+
+    # Patient then sends the correctly formatted original code.
+    executor.set_current_user_message(
+        f"CONFIRM {original_code}"
+    )
+
+    assert executor._invalidated_pending_booking is not None
+
+    result = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert result == {
+        "ok": False,
+        "error": "confirmation_not_received",
+    }
+
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is not None
+
+    assert await get_booking_count(
+        db_session,
+        owner.organization_id,
+        doctor_id,
+    ) == 0
+
+
+async def test_executor_blocks_repeated_booking_calls_after_confirmation_rejection(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True, preparation
+    original_code = preparation["confirmation_code"]
+
+    # Patient enters the bare code.
+    executor.set_current_user_message(original_code)
+
+    # Patient then enters the original code correctly.
+    executor.set_current_user_message(
+        f"CONFIRM {original_code}"
+    )
+
+    first_result = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert first_result == {
+        "ok": False,
+        "error": "confirmation_not_received",
+    }
+
+    # A repeated Gemini tool call must not prepare another code.
+    second_result = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert second_result == {
+        "ok": False,
+        "error": "confirmation_not_received",
+    }
+
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is not None
+
+
+async def test_executor_rejects_expired_confirmation(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True
+
+    confirmation_code = preparation["confirmation_code"]
+
+    executor.set_current_user_message(
+        f"CONFIRM {confirmation_code}"
+    )
+
+    assert executor._pending_booking is not None
+
+    # Move the clock beyond the 10-minute confirmation window.
+    clock.current += timedelta(minutes=11)
+
+    result = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert result == {
+        "ok": False,
+        "error": "confirmation_expired",
+    }
+
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is None
+
+    assert await get_booking_count(
+        db_session,
+        owner.organization_id,
+        doctor_id,
+    ) == 0
+
+
+async def test_executor_rejects_changed_booking_details(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True
+
+    confirmation_code = preparation["confirmation_code"]
+
+    executor.set_current_user_message(
+        f"CONFIRM {confirmation_code}"
+    )
+
+    changed_arguments = {
+        **arguments,
+        "start": "2026-12-21T09:30:00+05:30",
+    }
+
+    result = await executor.execute(
+        "book_appointment",
+        changed_arguments,
+    )
+
+    assert result == {
+        "ok": False,
+        "error": "booking_details_changed",
+    }
+
+    assert executor._pending_booking is None
+
+    assert await get_booking_count(
+        db_session,
+        owner.organization_id,
+        doctor_id,
+    ) == 0
+
+
+async def test_executor_clears_pending_confirmation_on_invalid_arguments(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True
+
+    confirmation_code = preparation["confirmation_code"]
+
+    executor.set_current_user_message(
+        f"CONFIRM {confirmation_code}"
+    )
+
+    invalid_arguments = {
+        **arguments,
+        "patient_phone": "123",
+    }
+
+    result = await executor.execute(
+        "book_appointment",
+        invalid_arguments,
+    )
+
+    assert result["ok"] is False
+    assert result["error"] == "invalid_arguments"
+    assert "patient_phone" in result["fields"]
+
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is None
+
+    assert await get_booking_count(
+        db_session,
+        owner.organization_id,
+        doctor_id,
+    ) == 0

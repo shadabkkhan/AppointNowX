@@ -7,10 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
     DoctorNotFoundError,
-    InvalidSlotDateError,
     NoAppointmentTypesConfiguredError,
+    SlotDateInPastError,
+    SlotDateTooFarError,
     UnknownAppointmentTypeError,
 )
+
 from app.models.appointment import Appointment, AppointmentStatus
 from app.models.doctor import Doctor
 from app.models.organization import Organization
@@ -92,8 +94,11 @@ async def get_free_slots(
     local_now = now.astimezone(doctor_timezone)
     days_ahead = (target_date - local_now.date()).days
 
-    if days_ahead < 0 or days_ahead > 60:
-        raise InvalidSlotDateError
+    if days_ahead < 0:
+        raise SlotDateInPastError
+
+    if days_ahead > 60:
+        raise SlotDateTooFarError
 
     durations = get_effective_appointment_durations(
         doctor,
@@ -106,7 +111,9 @@ async def get_free_slots(
     duration_minutes = durations.get(appointment_type)
 
     if duration_minutes is None:
-        raise UnknownAppointmentTypeError
+        raise UnknownAppointmentTypeError(
+            available_types=tuple(sorted(durations.keys()))
+        )
 
     if duration_minutes_override is not None:
         if duration_minutes_override <= 0:

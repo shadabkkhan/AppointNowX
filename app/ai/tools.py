@@ -74,13 +74,15 @@ class BookAppointmentArgs(BaseModel):
         )
 
 
+
 def get_tool_declarations() -> list[types.FunctionDeclaration]:
     return [
         types.FunctionDeclaration(
             name="list_doctors",
             description=(
                 "List bookable doctors in the current clinic. "
-                "Optionally filter by speciality."
+                "Optionally filter by speciality. "
+                "Only return doctors available through the clinic."
             ),
             parameters_json_schema=ListDoctorsArgs.model_json_schema(),
         ),
@@ -88,18 +90,32 @@ def get_tool_declarations() -> list[types.FunctionDeclaration]:
             name="find_available_slots",
             description=(
                 "Find available appointment slots for a doctor, date, "
-                "and appointment type. Always call this before booking. "
-                "Only use a start time returned by this tool."
+                "and appointment type. Always call this before preparing "
+                "a booking. Only use a start time returned by this tool. "
+                "The returned availability is subject to revalidation "
+                "when the booking is prepared and confirmed."
             ),
             parameters_json_schema=FindSlotsArgs.model_json_schema(),
         ),
         types.FunctionDeclaration(
             name="book_appointment",
             description=(
-                "Book an appointment only after the patient explicitly "
-                "confirms the doctor, appointment type, date, and time. "
-                "Call find_available_slots first and only book a returned "
-                "available start time."
+                "Two-stage appointment booking operation. "
+                "STAGE 1: After collecting the required patient details "
+                "and selecting a slot returned by find_available_slots, "
+                "call this tool to validate the booking and prepare a "
+                "pending confirmation. This stage does NOT create an "
+                "appointment. Show the returned booking summary and "
+                "confirmation code to the patient. "
+                "STAGE 2: Only after the patient sends the exact "
+                "confirmation command containing that code, call this "
+                "tool again with exactly the same booking arguments. "
+                "The executor validates the patient's actual message, "
+                "pending confirmation, expiry, and slot availability "
+                "before creating the appointment. Never claim success "
+                "unless the tool returns a successful booking result. "
+                "Never invent or modify booking details or confirmation "
+                "codes."
             ),
             parameters_json_schema=BookAppointmentArgs.model_json_schema(),
         ),
