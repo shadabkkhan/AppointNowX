@@ -756,3 +756,88 @@ def test_generate_with_tools_rejects_empty_responses(candidates):
                 ],
             )
         )
+
+
+
+@pytest.mark.parametrize(
+    ("exception_factory", "expected_error", "expected_calls"),
+    [
+        (
+            lambda request: interactions_errors.RateLimitError(
+                "Rate limited",
+                response=httpx.Response(429, request=request),
+                body={"error": "rate limit"},
+            ),
+            AIRateLimitedError,
+            2,
+        ),
+        (
+            lambda request: interactions_errors.InternalServerError(
+                "Server unavailable",
+                response=httpx.Response(503, request=request),
+                body={"error": "temporary failure"},
+            ),
+            AIUnavailableError,
+            2,
+        ),
+        (
+            lambda request: interactions_errors.BadRequestError(
+                "Invalid request",
+                response=httpx.Response(400, request=request),
+                body={"error": "invalid request"},
+            ),
+            AIServiceError,
+            1,
+        ),
+        (
+            lambda request: interactions_errors.APITimeoutError(
+                request=request,
+            ),
+            AIUnavailableError,
+            2,
+        ),
+    ],
+)
+def test_generate_with_tools_translates_api_errors(
+    monkeypatch,
+    exception_factory,
+    expected_error,
+    expected_calls,
+):
+    async def fake_sleep(seconds):
+        pass
+
+    monkeypatch.setattr("app.ai.client.asyncio.sleep", fake_sleep)
+
+    calls = 0
+    request = httpx.Request("POST", "https://example.com")
+
+    async def fake_generate_content(*, model, contents, config):
+        nonlocal calls
+        calls += 1
+        raise exception_factory(request)
+
+    fake_sdk = make_fake_sdk_client(None)
+    fake_sdk.aio.models.generate_content = fake_generate_content
+
+    client = GeminiClient(
+        api_key="test-key",
+        model="test-model",
+        max_retries=1,
+    )
+    client._client = fake_sdk
+
+    with pytest.raises(expected_error):
+        run(
+            client.generate_with_tools(
+                system="You are a dental assistant.",
+                messages=[
+                    {"role": "user", "parts": [{"text": "Hello"}]},
+                ],
+                declarations=[
+                    types.FunctionDeclaration(name="list_doctors"),
+                ],
+            )
+        )
+
+    assert calls == expected_calls

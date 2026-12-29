@@ -51,6 +51,40 @@ class PendingBooking:
     expires_at: datetime
 
 
+@dataclass(slots=True)
+class PendingBookingState:
+    """Confirmation state belonging to one organization and staff user."""
+
+    pending: PendingBooking | None = None
+    invalidated: PendingBooking | None = None
+
+
+class PendingBookingStore:
+    """In-process store for pending booking confirmations."""
+
+    def __init__(self) -> None:
+        self._states: dict[tuple[int, int], PendingBookingState] = {}
+
+    def get(
+        self,
+        organization_id: int,
+        user_id: int,
+    ) -> PendingBookingState:
+        key = (organization_id, user_id)
+
+        if key not in self._states:
+            self._states[key] = PendingBookingState()
+
+        return self._states[key]
+
+    def clear(
+        self,
+        organization_id: int,
+        user_id: int,
+    ) -> None:
+        self._states.pop((organization_id, user_id), None)
+
+
 def _select_suggested_slots(
     slots: list[datetime],
     limit: int = MAX_RETURNED_SLOTS,
@@ -109,25 +143,38 @@ class ToolExecutor:
         self,
         session: AsyncSession,
         organization_id: int,
+        user_id: int,
         now: datetime,
+        pending_booking_store: PendingBookingStore,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+
         if organization_id <= 0:
             raise ValueError("organization_id must be positive.")
+
+        if user_id <= 0:
+            raise ValueError("user_id must be positive.")
 
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be timezone-aware.")
 
         self.session = session
         self.organization_id = organization_id
+        self.user_id = user_id
         self.now = now
 
         self._tool_calls = 0
         self._booking_completed = False
         self._current_user_message = ""
-        self._pending_booking: PendingBooking | None = None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._invalidated_pending_booking: PendingBooking | None = None
+
+        self._tools_used: list[str] = []
+
+        self._pending_state = pending_booking_store.get(
+            organization_id,
+            user_id,
+        )
+
         self._booking_confirmation_rejected_this_turn = False
 
 
@@ -176,6 +223,7 @@ class ToolExecutor:
             }
 
         self._tool_calls += 1
+        self._tools_used.append(tool_name)
 
         if tool_name == "list_doctors":
             return await self._execute_list_doctors(arguments)
@@ -530,3 +578,31 @@ class ToolExecutor:
             "ok": False,
             "error": "internal_error",
         }
+
+    @property
+    def _pending_booking(self) -> PendingBooking | None:
+        return self._pending_state.pending
+
+
+    @_pending_booking.setter
+    def _pending_booking(self, value: PendingBooking | None) -> None:
+        self._pending_state.pending = value
+
+
+    @property
+    def _invalidated_pending_booking(self) -> PendingBooking | None:
+        return self._pending_state.invalidated
+
+
+    @_invalidated_pending_booking.setter
+    def _invalidated_pending_booking(
+        self,
+        value: PendingBooking | None,
+    ) -> None:
+        self._pending_state.invalidated = value
+
+
+    @property
+    def tools_used(self) -> list[str]:
+        """Return the names of tools executed during this request."""
+        return list(self._tools_used)
