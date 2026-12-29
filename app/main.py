@@ -10,12 +10,16 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from app.routers.appointments import router as appointments_router
+from app.routers.ai import router as ai_router
 
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
 from app.ai.client import GeminiClient
 
+from app.ai.tool_executor import PendingBookingStore
+
+from app.ai.ai_chat import StaffChatStore
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -43,6 +47,9 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+app.state.pending_booking_store = PendingBookingStore()
+app.state.staff_chat_store = StaffChatStore()
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
@@ -96,5 +103,10 @@ app.include_router(
 
 app.include_router(
     appointments_router,
+    prefix=settings.api_v1_prefix,
+)
+
+app.include_router(
+    ai_router,
     prefix=settings.api_v1_prefix,
 )

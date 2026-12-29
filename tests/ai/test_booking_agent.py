@@ -19,6 +19,8 @@ from app.ai.tool_executor import (
     MAX_RETURNED_SLOTS,
     ToolExecutor,
     _select_suggested_slots,
+    PendingBookingStore,
+    ToolExecutor
 )
 from app.core.tokens import create_access_token
 from app.models.appointment import Appointment
@@ -149,7 +151,7 @@ async def create_booking_test_context(
     client,
     db_session,
     *,
-    clock: TestClock,
+    clock: MutableClock,
 ):
     """Create an organization, configured doctor, and booking executor."""
 
@@ -164,7 +166,9 @@ async def create_booking_test_context(
     executor = ToolExecutor(
         session=db_session,
         organization_id=owner.organization_id,
+        user_id=owner.id,
         now=FIXED_NOW,
+        pending_booking_store=PendingBookingStore(),
         clock=clock,
     )
 
@@ -300,6 +304,8 @@ async def test_agent_completes_doctor_listing_slot_search_and_booking(
         session=db_session,
         organization_id=owner.organization_id,
         now=FIXED_NOW,
+        user_id=owner.id,
+        pending_booking_store=PendingBookingStore(),
     )
 
     booking_arguments = {
@@ -428,6 +434,7 @@ async def test_executor_rejects_doctor_from_another_organization(
         db_session,
         role=UserRole.OWNER,
     )
+
     organization_b = Organization(
         name="Other Clinic",
         type=organization_a_owner.organization.type,
@@ -436,16 +443,12 @@ async def test_executor_rejects_doctor_from_another_organization(
     db_session.add(organization_b)
     await db_session.flush()
 
-    organization_b_owner = await make_user(
-        db_session,
-        organization=organization_b,
-        role=UserRole.OWNER,
-    )
-
     executor = ToolExecutor(
         session=db_session,
         organization_id=organization_a_owner.organization_id,
+        user_id=organization_a_owner.id,
         now=FIXED_NOW,
+        pending_booking_store=PendingBookingStore(),
     )
 
     result = await executor.execute(
@@ -463,6 +466,101 @@ async def test_executor_rejects_doctor_from_another_organization(
     }
 
 
+
+async def test_pending_booking_confirmation_is_isolated_between_organizations(
+    client,
+    db_session,
+):
+    organization_a_owner = await make_user(
+        db_session,
+        role=UserRole.OWNER,
+    )
+
+    doctor_id = await create_doctor(client, organization_a_owner)
+    await configure_doctor(db_session, doctor_id)
+
+    organization_b_owner = await make_user(
+        db_session,
+        role=UserRole.OWNER,
+    )
+
+    assert (
+        organization_a_owner.organization_id
+        != organization_b_owner.organization_id
+    )
+
+    pending_booking_store = PendingBookingStore()
+
+    booking_arguments = {
+        "doctor_id": doctor_id,
+        "appointment_type": "consultation",
+        "start": BOOKING_START,
+        "patient_name": "Test Patient",
+        "patient_phone": "9876543210",
+    }
+
+    executor_a = ToolExecutor(
+        session=db_session,
+        organization_id=organization_a_owner.organization_id,
+        user_id=organization_a_owner.id,
+        now=FIXED_NOW,
+        pending_booking_store=pending_booking_store,
+    )
+
+    preparation = await executor_a.execute(
+        "book_appointment",
+        booking_arguments,
+    )
+
+    assert preparation["ok"] is True
+
+    confirmation_code = preparation["confirmation_code"]
+
+    executor_b = ToolExecutor(
+        session=db_session,
+        organization_id=organization_b_owner.organization_id,
+        user_id=organization_b_owner.id,
+        now=FIXED_NOW,
+        pending_booking_store=pending_booking_store,
+    )
+
+    executor_b.set_current_user_message(
+        f"CONFIRM {confirmation_code}"
+    )
+
+    result = await executor_b.execute(
+        "book_appointment",
+        booking_arguments,
+    )
+
+    assert result == {
+        "ok": False,
+        "error": "doctor_not_found",
+    }
+
+    # Clinic A's pending confirmation must remain untouched.
+    assert executor_a._pending_booking is not None
+    assert (
+        executor_a._pending_booking.confirmation_code
+        == confirmation_code
+    )
+
+    # Clinic B must not acquire Clinic A's pending confirmation.
+    assert executor_b._pending_booking is None
+
+    assert await get_booking_count(
+        db_session,
+        organization_a_owner.organization_id,
+        doctor_id,
+    ) == 0
+
+    assert await get_booking_count(
+        db_session,
+        organization_b_owner.organization_id,
+        doctor_id,
+    ) == 0
+
+
 async def test_executor_rejects_model_supplied_organization_id(
     db_session,
 ):
@@ -475,6 +573,8 @@ async def test_executor_rejects_model_supplied_organization_id(
         session=db_session,
         organization_id=owner.organization_id,
         now=FIXED_NOW,
+        user_id=owner.id,
+        pending_booking_store=PendingBookingStore(),
     )
 
     result = await executor.execute(
@@ -511,10 +611,14 @@ async def test_second_executor_cannot_double_book_an_occupied_slot(
         "patient_phone": "9876543210",
     }
 
+    pending_booking_store = PendingBookingStore()
+
     first_executor = ToolExecutor(
         session=db_session,
         organization_id=owner.organization_id,
         now=FIXED_NOW,
+        user_id=owner.id,
+        pending_booking_store=pending_booking_store,
     )
 
     first_result = await first_executor.execute(
@@ -541,6 +645,8 @@ async def test_second_executor_cannot_double_book_an_occupied_slot(
         session=db_session,
         organization_id=owner.organization_id,
         now=FIXED_NOW,
+        user_id=owner.id,
+        pending_booking_store=pending_booking_store,
     )
 
     second_result = await second_executor.execute(
@@ -570,6 +676,8 @@ async def test_executor_allows_only_one_successful_booking_per_instance(
         session=db_session,
         organization_id=owner.organization_id,
         now=FIXED_NOW,
+        user_id=owner.id,
+        pending_booking_store=PendingBookingStore(),
     )
 
     arguments = {
@@ -626,6 +734,8 @@ async def test_executor_enforces_maximum_tool_calls(
         session=db_session,
         organization_id=owner.organization_id,
         now=FIXED_NOW,
+        user_id=owner.id,
+        pending_booking_store=PendingBookingStore(),
     )
 
     for _ in range(MAX_TOOL_CALLS):
@@ -949,6 +1059,88 @@ async def test_unrelated_request_invalidates_pending_booking_confirmation(
     ) == 0
 
 
+async def test_agent_rejects_model_booking_call_without_user_confirmation(
+    client,
+    db_session,
+):
+    clock = MutableClock(FIXED_NOW)
+
+    owner, doctor_id, executor, arguments = (
+        await create_booking_test_context(
+            client,
+            db_session,
+            clock=clock,
+        )
+    )
+
+    preparation = await executor.execute(
+        "book_appointment",
+        arguments,
+    )
+
+    assert preparation["ok"] is True
+
+    confirmation_code = preparation["confirmation_code"]
+
+    conversation_history = [
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        "I want to book this consultation. "
+                        f"My confirmation code is {confirmation_code}."
+                    )
+                }
+            ],
+        }
+    ]
+
+    llm = FakeLLM(
+        [
+            model_tool_turn(
+                "book_appointment",
+                arguments,
+                call_id="book-without-confirm-command",
+            ),
+            model_text_turn(
+                "I cannot confirm that booking."
+            ),
+        ]
+    )
+
+    await run_booking_agent(
+        llm=llm,
+        executor=executor,
+        messages=conversation_history,
+        today=FIXED_NOW.date(),
+        clinic_timezone="Asia/Kolkata",
+        conversation_history=conversation_history,
+    )
+
+    assert len(llm.calls) == 2
+
+    tool_response = next(
+        part["function_response"]
+        for message in conversation_history
+        for part in message.get("parts", [])
+        if "function_response" in part
+    )
+
+    assert tool_response["response"] == {
+        "ok": False,
+        "error": "confirmation_not_received",
+    }
+
+    assert executor._pending_booking is None
+    assert executor._invalidated_pending_booking is not None
+
+    assert await get_booking_count(
+        db_session,
+        owner.organization_id,
+        doctor_id,
+    ) == 0
+
 async def test_dental_request_is_not_blocked_by_scope_guard():
     llm = FakeLLM(
         [model_text_turn("What type of dental appointment do you need?")]
@@ -1082,8 +1274,6 @@ async def test_executor_rejects_non_confirmation_message(
         owner.organization_id,
         doctor_id,
     ) == 0
-
-
 
 
 async def test_executor_preserves_invalidated_booking_across_turns(

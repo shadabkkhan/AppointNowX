@@ -281,21 +281,37 @@ async def run_booking_agent(
     if hasattr(executor, "set_current_user_message"):
         executor.set_current_user_message(latest_user_text)
 
-    if _is_unrelated_request(latest_user_text):
-        return OUT_OF_SCOPE_MESSAGE
-
     system = BOOKING_AGENT_SYSTEM_PROMPT.format(
         today=today.isoformat(),
         clinic_timezone=clinic_timezone,
     )
 
-    declarations = get_tool_declarations()
     conversation = (
         conversation_history
         if conversation_history is not None
         else list(messages)
     )
 
+    def finish(
+        text: str,
+        assistant_message: dict[str, Any] | None = None,
+    ) -> str:
+        if assistant_message is not None:
+            conversation.append(assistant_message)
+        else:
+            conversation.append(
+                {
+                    "role": "model",
+                    "parts": [{"text": text}],
+                }
+            )
+
+        return text
+
+    if _is_unrelated_request(latest_user_text):
+        return finish(OUT_OF_SCOPE_MESSAGE)
+
+    declarations = get_tool_declarations()
     booking_created = False
 
     for _ in range(MAX_AGENT_STEPS):
@@ -307,7 +323,7 @@ async def run_booking_agent(
 
         if not turn.tool_calls:
             if not turn.text or not turn.text.strip():
-                return SAFE_FALLBACK_MESSAGE
+                return finish(SAFE_FALLBACK_MESSAGE)
 
             final_text = turn.text.strip()
 
@@ -315,15 +331,12 @@ async def run_booking_agent(
                 not booking_created
                 and _claims_booking_success(final_text)
             ):
-                return BOOKING_NOT_CONFIRMED_MESSAGE
+                return finish(BOOKING_NOT_CONFIRMED_MESSAGE)
 
-            if turn.assistant_message is not None:
-                conversation.append(turn.assistant_message)
-
-            return final_text
+            return finish(final_text, turn.assistant_message)
 
         if turn.assistant_message is None:
-            return SAFE_FALLBACK_MESSAGE
+            return finish(SAFE_FALLBACK_MESSAGE)
 
         conversation.append(turn.assistant_message)
 
@@ -358,4 +371,4 @@ async def run_booking_agent(
                 }
             )
 
-    return SAFE_FALLBACK_MESSAGE
+    return finish(SAFE_FALLBACK_MESSAGE)
